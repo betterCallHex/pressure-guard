@@ -109,7 +109,14 @@ impl Agent {
             gone_quiet: self.probe.pids_idle_for(turns::QUIET_RUNNER_LOSES_ITS_TURN_AFTER),
         };
         self.turns.tend(&work, &snapshot, activity, &self.config);
-        self.housekeeper.tend(&work, &snapshot, &idle, &self.turns.taking_their_turn(), &self.config);
+        self.housekeeper.tend(
+            &work,
+            &snapshot,
+            &idle,
+            &self.turns.taking_their_turn(),
+            &self.turns.waiting_their_turn(),
+            &self.config,
+        );
         let interval = policy::scan_interval(&snapshot, &self.config, &self.enforcer.throttled());
         let interval = self.turns.scan_interval().map_or(interval, |while_taking_turns| while_taking_turns.min(interval));
         self.reschedule(interval);

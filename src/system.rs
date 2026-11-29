@@ -3,6 +3,7 @@ use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 use crate::user_wait::PagingApp;
 use serde::Serialize;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -849,7 +850,7 @@ pub fn memory_by_project() -> Vec<ProjectMemory> {
             .add(program_label(pid), bytes);
     }
     let mut projects: Vec<ProjectMemory> = projects.into_values().collect();
-    projects.sort_by(|left, right| right.bytes.cmp(&left.bytes));
+    projects.sort_by_key(|project| Reverse(project.bytes));
     projects
 }
 
@@ -860,7 +861,7 @@ impl ProjectMemory {
             Some((_, total)) => *total += bytes,
             None => self.programs.push((program, bytes)),
         }
-        self.programs.sort_by(|left, right| right.1.cmp(&left.1));
+        self.programs.sort_by_key(|(_, bytes)| Reverse(*bytes));
     }
 }
 

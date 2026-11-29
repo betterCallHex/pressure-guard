@@ -202,12 +202,12 @@ impl Rota {
 
     fn widen(&mut self, turn: Duration, now: Instant) {
         let roomy_since = *self.roomy_since.get_or_insert(now);
-        if now - roomy_since < turn {
+        if now - roomy_since < settling_time(turn) {
             return;
         }
         self.running_at_once *= 2;
         self.roomy_since = Some(now);
-        self.settled_from = now + turn / TURNS_TO_SETTLE_AFTER_RESUMING;
+        self.settled_from = now + settling_time(turn);
     }
 
     fn pass_the_turn(&mut self, jobs: &Jobs, turn: Duration, now: Instant) {
@@ -221,8 +221,12 @@ impl Rota {
         let had_their_turn: Vec<u32> = self.queue.drain(..self.running_at_once).collect();
         self.queue.extend(had_their_turn.into_iter().filter(|pid| !jobs.gone_quiet.contains(pid)));
         self.turn_started = now;
-        self.settled_from = now + turn / TURNS_TO_SETTLE_AFTER_RESUMING;
+        self.settled_from = now + settling_time(turn);
     }
+}
+
+fn settling_time(turn: Duration) -> Duration {
+    turn / TURNS_TO_SETTLE_AFTER_RESUMING
 }
 
 fn half(jobs: usize) -> usize {
@@ -366,13 +370,13 @@ mod tests {
     fn the_swapping_right_after_a_handover_is_not_taken_for_a_new_shortage() {
         let start = Instant::now();
         let all = [10, 11, 12, 13];
-        let mut rota = Rota { running_at_once: 2, ..Rota::starting(&all, start) };
+        let still_settling_until_the_handover = start + TURN + Duration::from_secs(1);
+        let mut rota = Rota { running_at_once: 2, settled_from: still_settling_until_the_handover, ..Rota::starting(&all, start) };
         let mut running = Vec::new();
         for second in 1..=14 {
             let held = held_by(&rota);
             let busy: Vec<u32> = all.iter().copied().filter(|pid| !held.contains(pid)).collect();
-            let swapping = second > 10;
-            rota = next_rota(Some(rota), &jobs(&busy, &held), swapping, TURN, start + Duration::from_secs(second)).unwrap();
+            rota = next_rota(Some(rota), &jobs(&busy, &held), true, TURN, start + Duration::from_secs(second)).unwrap();
             running.push((rota.queue[0], rota.running_at_once));
         }
         assert_eq!(running[8..], [(10, 2), (12, 2), (12, 2), (12, 2), (12, 2), (12, 1)]);
@@ -406,12 +410,12 @@ mod tests {
     }
 
     #[test]
-    fn once_memory_has_room_twice_as_many_jobs_run_after_each_roomy_turn() {
+    fn once_memory_has_room_twice_as_many_jobs_run_every_third_of_a_turn() {
         let start = Instant::now();
         let all = [10, 11, 12, 13, 14, 15, 16, 17];
         let mut rota = Rota { running_at_once: 1, ..Rota::starting(&all, start) };
         let mut running = Vec::new();
-        for second in [1, 9, 11, 20, 21, 31] {
+        for second in [1, 3, 5, 7, 9, 13] {
             let held = held_by(&rota);
             let busy: Vec<u32> = all.iter().copied().filter(|pid| !held.contains(pid)).collect();
             let Some(next) = next_rota(Some(rota.clone()), &jobs(&busy, &held), false, TURN, start + Duration::from_secs(second)) else {
