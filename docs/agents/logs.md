@@ -54,7 +54,7 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 | `memory_user` | memory pressure turned critical; one per project, biggest first | `directory`, `bytes`, `programs[{name, bytes}]` |
 | `scan_interval` | the interval changed | `seconds` |
 | `agent_yields` | a new agent got `nice` | `pid`, `name`, `nice` |
-| `agent_work_to_background` | agent work moved to background mode | `pressure`, `scope` (`idle`: only idle work; `all`: heat, saturated performance cores or thrashing), `moved`, `restored` |
+| `agent_work_to_background` | agent work moved to background mode | `pressure`, `scope` (`idle`: only idle work; `all`: heat or saturated performance cores in the last `agent_release_after_seconds`, or thrashing in this reading), `moved`, `restored` |
 | `agent_work_to_full_speed` | a calm `agent_release_after_seconds` passed | `restored`, `background_seconds` |
 | `turns_started` | memory short: memory-heavy jobs take turns | `memory_pressure`, `repacked_mb_per_second`, `turn_seconds`, `running[]`, `waiting[]` (each `{pid, name, footprint_mb}`) |
 | `turns_resized` | the number running at once changed | `repacked_mb_per_second`, `running[]`, `waiting[]` |
