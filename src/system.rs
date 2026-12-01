@@ -640,10 +640,13 @@ pub fn free_memory_percent() -> Option<i32> {
 }
 
 fn thermal_state() -> Stress {
-    let state = NSProcessInfo::processInfo().thermalState();
+    heat(NSProcessInfo::processInfo().thermalState())
+}
+
+fn heat(state: NSProcessInfoThermalState) -> Stress {
     if state == NSProcessInfoThermalState::Critical {
         Stress::Critical
-    } else if state == NSProcessInfoThermalState::Serious {
+    } else if state != NSProcessInfoThermalState::Nominal {
         Stress::Elevated
     } else {
         Stress::Calm
@@ -940,6 +943,14 @@ pub fn memory_footprint(pid: u32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heat_counts_from_the_first_step_out_of_nominal() {
+        assert_eq!(heat(NSProcessInfoThermalState::Nominal), Stress::Calm);
+        assert_eq!(heat(NSProcessInfoThermalState::Fair), Stress::Elevated);
+        assert_eq!(heat(NSProcessInfoThermalState::Serious), Stress::Elevated);
+        assert_eq!(heat(NSProcessInfoThermalState::Critical), Stress::Critical);
+    }
 
     fn own_cpu_time() -> Duration {
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
