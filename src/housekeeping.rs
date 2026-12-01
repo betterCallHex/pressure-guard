@@ -11,7 +11,7 @@ pub struct Housekeeper {
     yielding_agents: BTreeSet<u32>,
     mode: Mode,
     calm_since: Option<Instant>,
-    last_strained: Option<Instant>,
+    last_heated: Option<Instant>,
     in_background: usize,
 }
 
@@ -23,7 +23,7 @@ enum Mode {
 
 impl Housekeeper {
     pub fn new(dry_run: bool) -> Housekeeper {
-        Housekeeper { dry_run, yielding_agents: BTreeSet::new(), mode: Mode::FullSpeed, calm_since: None, last_strained: None, in_background: 0 }
+        Housekeeper { dry_run, yielding_agents: BTreeSet::new(), mode: Mode::FullSpeed, calm_since: None, last_heated: None, in_background: 0 }
     }
 
     pub fn tend(
@@ -39,11 +39,11 @@ impl Housekeeper {
         let pressure = snapshot.stress();
         let now = Instant::now();
         self.calm_since = if pressure == Stress::Calm { Some(self.calm_since.unwrap_or(now)) } else { None };
-        if snapshot.thermal != Stress::Calm || snapshot.user_cores_saturated() {
-            self.last_strained = Some(now);
+        if snapshot.thermal != Stress::Calm {
+            self.last_heated = Some(now);
         }
-        let cores_strained = self.last_strained.is_some_and(|at| now - at < config.agent_release_after());
-        let all_work_yields = cores_strained || snapshot.is_thrashing(config);
+        let still_cooling = self.last_heated.is_some_and(|at| now - at < config.agent_release_after());
+        let all_work_yields = still_cooling || snapshot.user_cores_saturated() || snapshot.is_thrashing(config);
         let next = next_mode(self.mode, pressure, self.calm_since.map(|since| now - since), config.agent_release_after(), now);
         let background = match next {
             Mode::FullSpeed => Vec::new(),
@@ -216,28 +216,50 @@ mod tests {
     }
 
     #[test]
-    fn saturated_performance_cores_alone_move_agent_work_to_the_efficiency_cores() {
+    fn saturated_performance_cores_alone_move_busy_agent_work_to_the_efficiency_cores() {
         let mut housekeeper = Housekeeper::new(true);
-        let saturated = Snapshot { saturated_clusters: vec!["performance".to_string()], ..calm() };
-        housekeeper.tend(&AgentWork::default(), &saturated, &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &Config::default());
-        assert!(matches!(housekeeper.mode, Mode::Background { .. }));
-        assert!(housekeeper.last_strained.is_some(), "busy agent work goes to the efficiency cores too");
+        housekeeper.tend(&work(&[10, 11]), &saturated("performance"), &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &Config::default());
+        assert_eq!(housekeeper.in_background(), 2);
     }
 
     #[test]
-    fn a_mac_with_one_cluster_saturated_moves_agent_work_to_the_background() {
+    fn a_mac_with_one_cluster_saturated_moves_busy_agent_work_to_the_background() {
         let mut housekeeper = Housekeeper::new(true);
-        let saturated = Snapshot { saturated_clusters: vec!["all".to_string()], ..calm() };
-        housekeeper.tend(&AgentWork::default(), &saturated, &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &Config::default());
-        assert!(housekeeper.last_strained.is_some());
+        housekeeper.tend(&work(&[10, 11]), &saturated("all"), &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &Config::default());
+        assert_eq!(housekeeper.in_background(), 2);
     }
 
     #[test]
     fn saturated_efficiency_cores_leave_busy_agent_work_free_to_use_idle_performance_cores() {
         let mut housekeeper = Housekeeper::new(true);
-        let saturated = Snapshot { saturated_clusters: vec!["efficiency".to_string()], ..calm() };
-        housekeeper.tend(&AgentWork::default(), &saturated, &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &Config::default());
-        assert!(housekeeper.last_strained.is_none(), "agent work saturating the efficiency cores would hold itself there");
+        housekeeper.tend(&work(&[10, 11]), &saturated("efficiency"), &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &Config::default());
+        assert_eq!(housekeeper.in_background(), 0, "agent work saturating the efficiency cores would hold itself there");
+    }
+
+    #[test]
+    fn saturated_performance_cores_move_busy_agent_work_to_the_background_only_while_they_read_saturated() {
+        let mut housekeeper = Housekeeper::new(true);
+        let busy = work(&[10, 11]);
+        let config = Config::default();
+        housekeeper.tend(&busy, &saturated("performance"), &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &config);
+        let while_saturated = housekeeper.in_background();
+        housekeeper.tend(&busy, &saturated("efficiency"), &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &config);
+        assert_eq!((while_saturated, housekeeper.in_background()), (2, 0));
+    }
+
+    #[test]
+    fn heat_keeps_busy_agent_work_in_the_background_until_a_calm_minute_passes() {
+        let mut housekeeper = Housekeeper::new(true);
+        let busy = work(&[10, 11]);
+        let config = Config::default();
+        let hot = Snapshot { thermal: Stress::Elevated, ..calm() };
+        housekeeper.tend(&busy, &hot, &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &config);
+        housekeeper.tend(&busy, &calm(), &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &config);
+        assert_eq!(housekeeper.in_background(), 2);
+    }
+
+    fn saturated(cluster: &str) -> Snapshot {
+        Snapshot { saturated_clusters: vec![cluster.to_string()], ..calm() }
     }
 
     #[test]
@@ -277,17 +299,17 @@ mod tests {
     fn a_compressor_burst_that_spills_nothing_to_swap_leaves_busy_agent_work_at_full_speed() {
         let mut housekeeper = Housekeeper::new(true);
         let burst = Snapshot { memory: Stress::Elevated, repacked_megabytes_per_second: 1725.0, ..calm() };
-        housekeeper.tend(&AgentWork::default(), &burst, &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &Config::default());
-        assert!(housekeeper.last_strained.is_none());
+        housekeeper.tend(&work(&[10, 11]), &burst, &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &Config::default());
+        assert_eq!(housekeeper.in_background(), 0);
     }
 
     #[test]
     fn tight_memory_that_is_not_thrashing_leaves_busy_agent_work_at_full_speed() {
         let mut housekeeper = Housekeeper::new(true);
         let tight = Snapshot { memory: Stress::Elevated, repacked_megabytes_per_second: 40.0, ..calm() };
-        housekeeper.tend(&AgentWork::default(), &tight, &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &Config::default());
+        housekeeper.tend(&work(&[10, 11]), &tight, &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &Config::default());
         assert!(matches!(housekeeper.mode, Mode::Background { .. }));
-        assert!(housekeeper.last_strained.is_none());
+        assert_eq!(housekeeper.in_background(), 0);
     }
 
     fn calm() -> Snapshot {

@@ -577,7 +577,11 @@ fn app_pids() -> HashSet<u32> {
 }
 
 pub fn process_name(pid: u32) -> String {
-    process_path(pid).file_name().map_or_else(|| format!("pid {pid}"), |name| name.to_string_lossy().into_owned())
+    executable_name(pid, &process_path(pid))
+}
+
+fn executable_name(pid: u32, path: &Path) -> String {
+    path.file_name().map_or_else(|| format!("pid {pid}"), |name| name.to_string_lossy().into_owned())
 }
 
 fn process_path(pid: u32) -> PathBuf {
@@ -689,11 +693,8 @@ pub fn agent_work(config: &Config) -> AgentWork {
     for (pid, entry) in &table {
         children.entry(entry.parent).or_default().push(*pid);
     }
-    let agents: Vec<(u32, String)> = table
-        .keys()
-        .map(|pid| (*pid, program_label(*pid)))
-        .filter(|(_, name)| config.is_agent_program(name))
-        .collect();
+    let agents: Vec<(u32, String)> =
+        table.keys().filter_map(|pid| Some((*pid, agent_program(*pid, &process_path(*pid), config)?))).collect();
     let members: Vec<u32> = agents.iter().flat_map(|(pid, _)| descendants(*pid, &children)).collect();
     let started_by_agents =
         table.keys().filter(|pid| is_marked_as_agent_work(**pid, config) && !made_by_apple(**pid, &table));
@@ -890,11 +891,23 @@ fn gigabytes(bytes: u64) -> String {
 }
 
 fn program_label(pid: u32) -> String {
-    let path = process_path(pid);
+    label(pid, &process_path(pid))
+}
+
+fn label(pid: u32, path: &Path) -> String {
     if path.parent().is_some_and(|folder| folder.ends_with("claude/versions")) {
         return "claude".to_string();
     }
-    process_name(pid)
+    executable_name(pid, path)
+}
+
+fn agent_program(pid: u32, path: &Path, config: &Config) -> Option<String> {
+    let name = label(pid, path);
+    (!is_app(path) && config.is_agent_program(&name)).then_some(name)
+}
+
+fn is_app(path: &Path) -> bool {
+    path.parent().is_some_and(|folder| folder.ends_with("Contents/MacOS"))
 }
 
 fn working_directory(pid: u32) -> Option<PathBuf> {
@@ -1059,6 +1072,17 @@ mod tests {
         let test_binary = own.programs.iter().find(|(name, _)| name.starts_with("pressure_guard"));
         assert!(test_binary.is_some_and(|(_, bytes)| *bytes > 0), "{own}");
         assert!(projects.windows(2).all(|pair| pair[0].bytes >= pair[1].bytes));
+    }
+
+    #[test]
+    fn an_app_named_like_an_agent_is_the_users_app_and_not_an_agent() {
+        let config = Config::default();
+        let agent = |path: &str| agent_program(0, Path::new(path), &config);
+        assert_eq!(agent("/Applications/Claude.app/Contents/MacOS/Claude"), None);
+        assert_eq!(agent("/Applications/Codex.app/Contents/MacOS/Codex"), None);
+        assert_eq!(agent("/Users/me/.local/share/claude/versions/2.1.332").as_deref(), Some("claude"));
+        assert_eq!(agent("/Users/me/Library/Application Support/Claude/claude-code-vm/2.1.330/claude").as_deref(), Some("claude"));
+        assert_eq!(agent("/opt/homebrew/bin/codex").as_deref(), Some("codex"));
     }
 
     #[test]
