@@ -38,7 +38,7 @@ Measured on a 16 GB MacBook Air with about 12 GB free: 8 busy and 6 idle agent j
 
 When memory pressure turns critical, the log lists the projects using the most memory and the programs in each, so a slowdown can be traced afterwards.
 
-Nothing is ever closed, or announced with a pop-up. Stopping the agent restores every process it slowed and resumes every job it held; if it crashes or is killed, its watchdog resumes the held jobs, launchd restarts it, and the new start restores the rest.
+Nothing is ever closed, or announced with a pop-up. Stopping the agent restores every process it slowed and resumes every job it held, except that agents already running keep `nice 10` until they restart, since macOS lets only root raise priority; if it crashes or is killed, its watchdog resumes the held jobs, launchd restarts it, and the new start restores the rest.
 
 ## If it freezes
 
