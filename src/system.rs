@@ -646,7 +646,7 @@ fn thermal_state() -> Stress {
 fn heat(state: NSProcessInfoThermalState) -> Stress {
     if state == NSProcessInfoThermalState::Critical {
         Stress::Critical
-    } else if state != NSProcessInfoThermalState::Nominal {
+    } else if state == NSProcessInfoThermalState::Serious {
         Stress::Elevated
     } else {
         Stress::Calm
@@ -945,9 +945,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn heat_counts_from_the_first_step_out_of_nominal() {
+    fn heat_counts_from_serious_since_a_fanless_air_rests_at_fair() {
         assert_eq!(heat(NSProcessInfoThermalState::Nominal), Stress::Calm);
-        assert_eq!(heat(NSProcessInfoThermalState::Fair), Stress::Elevated);
+        assert_eq!(heat(NSProcessInfoThermalState::Fair), Stress::Calm);
         assert_eq!(heat(NSProcessInfoThermalState::Serious), Stress::Elevated);
         assert_eq!(heat(NSProcessInfoThermalState::Critical), Stress::Critical);
     }

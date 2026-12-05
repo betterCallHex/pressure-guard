@@ -24,7 +24,7 @@ Measured on a 16 GB MacBook Air with about 12 GB free: 8 busy and 6 idle agent j
 | Swap written | 5.1 and 6.2 GB | 1.1 and 0.2 GB |
 | Agent work done (rounds a second) | 2.0 and 1.0 | 59 and 74 |
 
-**When heat or busy performance cores get tight, all agent work moves to the background.** Background mode runs agent work on the efficiency cores, so the Mac cools and the performance cores stay free for you. Agents keep running every command. Once the thermal state leaves normal, it lasts until a calm minute has passed (`agent_release_after_seconds`): a fanless Air pays for heat minutes later. While the performance cores read 90% busy (`busy_cpu_percent`), it lasts only for that reading: holding it a minute after each busy reading kept agent work on the efficiency cores while the performance cores sat more than half idle, and your apps' lag stayed under 7 ms even on busy readings.
+**When heat or busy performance cores get tight, all agent work moves to the background.** Background mode runs agent work on the efficiency cores, so the Mac cools and the performance cores stay free for you. Agents keep running every command. Once the thermal state reaches *serious*, it lasts until a calm minute has passed (`agent_release_after_seconds`): a fanless Air pays for heat minutes later. *Fair* does not count: an Air rests there under light load, so counting it kept agent work on the efficiency cores on a Mac that was barely busy. While the performance cores read 90% busy (`busy_cpu_percent`), it lasts only for that reading: holding it a minute after each busy reading kept agent work on the efficiency cores while the performance cores sat more than half idle, and your apps' lag stayed under 7 ms even on busy readings.
 
 **Never touched otherwise:** every app, including menu-bar apps, and everything an app launched: Terminal builds, dev servers, browser tabs, call audio. macOS's own ownership records ("responsible process") decide this. Also never touched: anything that isn't part of macOS, such as Homebrew services (Postgres, Redis), VPN extensions and other third-party daemons; the `protect` list (AirDrop, Handoff, Universal Control, calls, Siri, accessibility); and anything owned by root.
 
@@ -32,7 +32,7 @@ Measured on a 16 GB MacBook Air with about 12 GB free: 8 busy and 6 idle agent j
 
 | Situation | What it does |
 |---|---|
-| Memory pressure *warning*, thermal *fair* or *serious*, or a core cluster (efficiency or performance cores) 90% busy | Busy background services (above 30% CPU) get Darwin background priority: efficiency cores, throttled disk and network. They keep running. Released once the Mac is calm. |
+| Memory pressure *warning*, thermal *serious*, or a core cluster (efficiency or performance cores) 90% busy | Busy background services (above 30% CPU) get Darwin background priority: efficiency cores, throttled disk and network. They keep running. Released once the Mac is calm. |
 | Memory pressure or thermal *critical* | The same, for background services above 10% CPU. |
 | A background service pegs the CPU for 3 minutes | Slowed the same way even on a calm Mac, to stop the heat before it builds. Released after 3 quiet minutes. |
 
