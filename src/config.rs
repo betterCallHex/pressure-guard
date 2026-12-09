@@ -120,9 +120,12 @@ impl Config {
     }
 
     pub fn is_thrashing(&self, repacked_megabytes_per_second: f64, swapping: Swapping) -> bool {
-        self.thrashing_megabytes_per_second > 0.0
-            && repacked_megabytes_per_second >= self.thrashing_megabytes_per_second
+        self.is_repacking(repacked_megabytes_per_second)
             && swapping.out_mb_per_second >= SPILLING_TO_SWAP_MEGABYTES_PER_SECOND
+    }
+
+    pub fn is_repacking(&self, repacked_megabytes_per_second: f64) -> bool {
+        self.thrashing_megabytes_per_second > 0.0 && repacked_megabytes_per_second >= self.thrashing_megabytes_per_second
     }
 
     pub fn turn(&self) -> Option<Duration> {

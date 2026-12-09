@@ -155,9 +155,7 @@ fn memory_reading(snapshot: &Snapshot, config: &Config) -> Memory {
     if is_short(snapshot, config) {
         return Memory::Short;
     }
-    let repacking = config.thrashing_megabytes_per_second > 0.0
-        && snapshot.repacked_megabytes_per_second >= config.thrashing_megabytes_per_second;
-    if repacking { Memory::Churning } else { Memory::Roomy }
+    if config.is_repacking(snapshot.repacked_megabytes_per_second) { Memory::Churning } else { Memory::Roomy }
 }
 
 fn next_rota(rota: Option<Rota>, jobs: &Jobs, memory: Memory, turn: Duration, now: Instant) -> Option<Rota> {
