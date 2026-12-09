@@ -28,6 +28,13 @@ struct Rota {
     roomy_since: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Memory {
+    Short,
+    Churning,
+    Roomy,
+}
+
 #[derive(Debug, Default)]
 struct Jobs {
     alive: BTreeSet<u32>,
@@ -61,7 +68,8 @@ impl Turns {
     }
 
     pub fn tend(&mut self, work: &AgentWork, snapshot: &Snapshot, activity: Activity, config: &Config) {
-        self.short = config.turn().is_some() && is_short(snapshot, config);
+        let memory = memory_reading(snapshot, config);
+        self.short = config.turn().is_some() && memory == Memory::Short;
         let Some(turn) = config.turn().filter(|_| self.short || self.rota.is_some()) else {
             self.stop();
             return;
@@ -74,7 +82,7 @@ impl Turns {
             gone_quiet: activity.gone_quiet,
         };
         let before = self.rota.take();
-        let after = next_rota(before.clone(), &jobs, self.short, turn, now);
+        let after = next_rota(before.clone(), &jobs, memory, turn, now);
         announce(before.as_ref(), after.as_ref(), snapshot, turn, now);
         self.hold_only(after.as_ref().map(|rota| rota.waiting().iter().copied().collect()).unwrap_or_default());
         self.rota = after;
@@ -143,15 +151,25 @@ fn heavy_busy_jobs(work: &AgentWork, active: &HashSet<u32>, held: &BTreeSet<u32>
     jobs.into_iter().map(|(_, pid)| pid).collect()
 }
 
-fn next_rota(rota: Option<Rota>, jobs: &Jobs, short: bool, turn: Duration, now: Instant) -> Option<Rota> {
+fn memory_reading(snapshot: &Snapshot, config: &Config) -> Memory {
+    if is_short(snapshot, config) {
+        return Memory::Short;
+    }
+    let repacking = config.thrashing_megabytes_per_second > 0.0
+        && snapshot.repacked_megabytes_per_second >= config.thrashing_megabytes_per_second;
+    if repacking { Memory::Churning } else { Memory::Roomy }
+}
+
+fn next_rota(rota: Option<Rota>, jobs: &Jobs, memory: Memory, turn: Duration, now: Instant) -> Option<Rota> {
+    let short = memory == Memory::Short;
     let Some(mut rota) = rota else {
         return (short && jobs.heavy.len() > 1).then(|| Rota::starting(&jobs.heavy, now));
     };
-    rota.queue = rota.queue_with(jobs);
-    match (short, now >= rota.settled_from) {
-        (true, true) => rota.narrow(now),
-        (true, false) => {}
-        (false, _) => rota.widen(turn, now),
+    rota.queue = rota.queue_with(jobs, short);
+    match (memory, now >= rota.settled_from) {
+        (Memory::Short, true) => rota.narrow(now),
+        (Memory::Roomy, _) => rota.widen(turn, now),
+        _ => rota.roomy_since = None,
     }
     if !short && rota.waiting().is_empty() {
         return None;
@@ -180,7 +198,7 @@ impl Rota {
         &self.queue[self.running().len()..]
     }
 
-    fn queue_with(&self, jobs: &Jobs) -> Vec<u32> {
+    fn queue_with(&self, jobs: &Jobs, short: bool) -> Vec<u32> {
         let staying = self
             .queue
             .iter()
@@ -190,7 +208,7 @@ impl Rota {
                 jobs.alive.contains(pid) && (keeps_its_turn || jobs.held.contains(pid) || jobs.heavy.contains(pid))
             })
             .map(|(_, pid)| pid);
-        let arriving = jobs.heavy.iter().filter(|pid| !self.queue.contains(pid));
+        let arriving = jobs.heavy.iter().filter(|pid| short && !self.queue.contains(pid));
         staying.chain(arriving).copied().collect()
     }
 
@@ -316,21 +334,21 @@ mod tests {
 
     #[test]
     fn nothing_takes_turns_while_memory_has_room() {
-        assert_eq!(next_rota(None, &jobs(&[10, 11, 12, 13], &[]), false, TURN, Instant::now()), None);
+        assert_eq!(next_rota(None, &jobs(&[10, 11, 12, 13], &[]), Memory::Roomy, TURN, Instant::now()), None);
     }
 
     #[test]
     fn a_shortage_lets_half_the_heavy_jobs_run_and_holds_the_lighter_half() {
-        let rota = next_rota(None, &jobs(&[10, 11, 12, 13], &[]), true, TURN, Instant::now()).unwrap();
+        let rota = next_rota(None, &jobs(&[10, 11, 12, 13], &[]), Memory::Short, TURN, Instant::now()).unwrap();
         assert_eq!((rota.running_at_once, held_by(&rota)), (2, vec![12, 13]));
     }
 
     #[test]
     fn a_lone_heavy_job_is_never_held() {
         let start = Instant::now();
-        assert_eq!(next_rota(None, &jobs(&[10], &[]), true, TURN, start), None);
+        assert_eq!(next_rota(None, &jobs(&[10], &[]), Memory::Short, TURN, start), None);
         let last_one_left = Rota { running_at_once: 1, ..Rota::starting(&[10], start) };
-        let later = next_rota(Some(last_one_left), &jobs(&[10], &[]), true, TURN, start + Duration::from_secs(60)).unwrap();
+        let later = next_rota(Some(last_one_left), &jobs(&[10], &[]), Memory::Short, TURN, start + Duration::from_secs(60)).unwrap();
         assert_eq!((later.running_at_once, held_by(&later)), (1, vec![]));
     }
 
@@ -338,12 +356,12 @@ mod tests {
     fn while_the_shortage_lasts_fewer_jobs_run_at_once_down_to_one() {
         let start = Instant::now();
         let all = [10, 11, 12, 13, 14, 15, 16, 17];
-        let mut rota = next_rota(None, &jobs(&all, &[]), true, TURN, start).unwrap();
+        let mut rota = next_rota(None, &jobs(&all, &[]), Memory::Short, TURN, start).unwrap();
         let mut running = vec![rota.running_at_once];
         for second in 1..=9 {
             let held = held_by(&rota);
             let busy: Vec<u32> = all.iter().copied().filter(|pid| !held.contains(pid)).collect();
-            rota = next_rota(Some(rota), &jobs(&busy, &held), true, TURN, start + Duration::from_secs(second)).unwrap();
+            rota = next_rota(Some(rota), &jobs(&busy, &held), Memory::Short, TURN, start + Duration::from_secs(second)).unwrap();
             running.push(rota.running_at_once);
         }
         assert_eq!(running, [4, 4, 4, 2, 2, 2, 1, 1, 1, 1]);
@@ -358,7 +376,7 @@ mod tests {
         for second in 0..30 {
             let held = held_by(&rota);
             let busy: Vec<u32> = all.iter().copied().filter(|pid| !held.contains(pid)).collect();
-            rota = next_rota(Some(rota), &jobs(&busy, &held), true, TURN, start + Duration::from_secs(second)).unwrap();
+            rota = next_rota(Some(rota), &jobs(&busy, &held), Memory::Short, TURN, start + Duration::from_secs(second)).unwrap();
             ran.push(rota.queue[0]);
         }
         assert_eq!(ran[..10], [10; 10]);
@@ -376,7 +394,7 @@ mod tests {
         for second in 1..=14 {
             let held = held_by(&rota);
             let busy: Vec<u32> = all.iter().copied().filter(|pid| !held.contains(pid)).collect();
-            rota = next_rota(Some(rota), &jobs(&busy, &held), true, TURN, start + Duration::from_secs(second)).unwrap();
+            rota = next_rota(Some(rota), &jobs(&busy, &held), Memory::Short, TURN, start + Duration::from_secs(second)).unwrap();
             running.push((rota.queue[0], rota.running_at_once));
         }
         assert_eq!(running[8..], [(10, 2), (12, 2), (12, 2), (12, 2), (12, 2), (12, 1)]);
@@ -386,7 +404,7 @@ mod tests {
     fn a_job_that_finishes_hands_its_place_to_the_next_in_line_at_once() {
         let start = Instant::now();
         let rota = Rota { running_at_once: 1, ..Rota::starting(&[10, 11, 12], start) };
-        let next = next_rota(Some(rota), &jobs(&[], &[11, 12]), true, TURN, start + Duration::from_secs(1)).unwrap();
+        let next = next_rota(Some(rota), &jobs(&[], &[11, 12]), Memory::Short, TURN, start + Duration::from_secs(1)).unwrap();
         assert_eq!((next.queue[0], held_by(&next)), (11, vec![12]));
     }
 
@@ -394,8 +412,41 @@ mod tests {
     fn a_job_that_grows_heavy_during_a_shortage_joins_the_end_of_the_line() {
         let start = Instant::now();
         let rota = Rota { running_at_once: 1, ..Rota::starting(&[10, 11], start) };
-        let next = next_rota(Some(rota), &jobs(&[10, 20], &[11]), true, TURN, start + Duration::from_secs(1)).unwrap();
+        let next = next_rota(Some(rota), &jobs(&[10, 20], &[11]), Memory::Short, TURN, start + Duration::from_secs(1)).unwrap();
         assert_eq!(next.queue, [10, 11, 20]);
+    }
+
+    #[test]
+    fn a_job_that_grows_heavy_while_memory_has_room_keeps_running() {
+        let start = Instant::now();
+        let rota = Rota { running_at_once: 1, ..Rota::starting(&[10, 11], start) };
+        let next = next_rota(Some(rota), &jobs(&[10, 20], &[11]), Memory::Roomy, TURN, start + Duration::from_secs(1)).unwrap();
+        assert_eq!((held_by(&next), next.queue), (vec![11], vec![10, 11]));
+    }
+
+    #[test]
+    fn a_shortage_or_a_churning_compressor_starts_the_wait_for_room_over() {
+        use Memory::{Churning, Roomy, Short};
+        let start = Instant::now();
+        let all = [10, 11, 12, 13];
+        let mut rota = Rota { running_at_once: 1, settled_from: start + TURN, ..Rota::starting(&all, start) };
+        let mut running = Vec::new();
+        let readings = [(1, Roomy), (2, Roomy), (3, Short), (4, Roomy), (5, Roomy), (6, Churning), (8, Roomy), (12, Roomy)];
+        for (second, memory) in readings {
+            let held = held_by(&rota);
+            let busy: Vec<u32> = all.iter().copied().filter(|pid| !held.contains(pid)).collect();
+            rota = next_rota(Some(rota), &jobs(&busy, &held), memory, TURN, start + Duration::from_secs(second)).unwrap();
+            running.push(rota.running_at_once);
+        }
+        assert_eq!(running, [1, 1, 1, 1, 1, 1, 1, 2]);
+    }
+
+    #[test]
+    fn memory_has_room_only_once_the_compressor_calms_down() {
+        let config = Config::default();
+        let paused_spill = reading(Stress::Elevated, 6500.0, Swapping::default());
+        let calm = reading(Stress::Elevated, 250.0, Swapping::default());
+        assert_eq!((memory_reading(&paused_spill, &config), memory_reading(&calm, &config)), (Memory::Churning, Memory::Roomy));
     }
 
     #[test]
@@ -405,8 +456,8 @@ mod tests {
         let rota = Rota { running_at_once: 1, ..Rota::starting(&[10, 11], start) };
         let pausing = Jobs { alive: BTreeSet::from([10, 11]), ..jobs(&[], &[11]) };
         let quiet = Jobs { alive: BTreeSet::from([10, 11]), gone_quiet: HashSet::from([10]), ..jobs(&[], &[11]) };
-        assert_eq!(next_rota(Some(rota.clone()), &pausing, true, TURN, later).unwrap().queue, [10, 11]);
-        assert_eq!(next_rota(Some(rota), &quiet, true, TURN, later).unwrap().queue, [11]);
+        assert_eq!(next_rota(Some(rota.clone()), &pausing, Memory::Short, TURN, later).unwrap().queue, [10, 11]);
+        assert_eq!(next_rota(Some(rota), &quiet, Memory::Short, TURN, later).unwrap().queue, [11]);
     }
 
     #[test]
@@ -418,7 +469,7 @@ mod tests {
         for second in [1, 3, 5, 7, 9, 13] {
             let held = held_by(&rota);
             let busy: Vec<u32> = all.iter().copied().filter(|pid| !held.contains(pid)).collect();
-            let Some(next) = next_rota(Some(rota.clone()), &jobs(&busy, &held), false, TURN, start + Duration::from_secs(second)) else {
+            let Some(next) = next_rota(Some(rota.clone()), &jobs(&busy, &held), Memory::Roomy, TURN, start + Duration::from_secs(second)) else {
                 running.push(usize::MAX);
                 break;
             };
@@ -450,8 +501,8 @@ mod tests {
         let start = Instant::now();
         let rota = Rota { running_at_once: 2, ..Rota::starting(&[10, 11, 12], start) };
         let one_finished = jobs(&[10], &[12]);
-        assert_eq!(next_rota(Some(rota.clone()), &one_finished, false, TURN, start + Duration::from_secs(1)), None);
-        assert!(next_rota(Some(rota), &one_finished, true, TURN, start + Duration::from_secs(1)).is_some());
+        assert_eq!(next_rota(Some(rota.clone()), &one_finished, Memory::Roomy, TURN, start + Duration::from_secs(1)), None);
+        assert!(next_rota(Some(rota), &one_finished, Memory::Short, TURN, start + Duration::from_secs(1)).is_some());
     }
 
     #[test]
