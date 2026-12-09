@@ -50,7 +50,9 @@ early_memory_free_percent = 30
 thrashing_megabytes_per_second = 600
 # While memory is short (thrashing, or memory pressure critical) busy agent processes holding at least turn_megabytes
 # take turns: half keep running and the rest are held, half again if the shortage lasts, down to one. The turn passes
-# to the ones that waited every turn_seconds, and every third of a turn that passes with room to spare lets twice as many run.
+# to the ones that waited every turn_seconds, and every third of a turn that passes with room to spare (repacking
+# under thrashing_megabytes_per_second) lets twice as many run.
+# A job that grows heavy while memory has room runs and never joins the queue.
 # Every job runs to its end; agents and anything started by an interactive shell are never held (0 seconds turns this off).
 turn_seconds = 30
 turn_megabytes = 256
