@@ -12,6 +12,7 @@ pub struct Housekeeper {
     mode: Mode,
     calm_since: Option<Instant>,
     last_heated: Option<Instant>,
+    background_since: Option<Instant>,
     in_background: usize,
 }
 
@@ -23,7 +24,15 @@ enum Mode {
 
 impl Housekeeper {
     pub fn new(dry_run: bool) -> Housekeeper {
-        Housekeeper { dry_run, yielding_agents: BTreeSet::new(), mode: Mode::FullSpeed, calm_since: None, last_heated: None, in_background: 0 }
+        Housekeeper {
+            dry_run,
+            yielding_agents: BTreeSet::new(),
+            mode: Mode::FullSpeed,
+            calm_since: None,
+            last_heated: None,
+            background_since: None,
+            in_background: 0,
+        }
     }
 
     pub fn tend(
@@ -36,59 +45,69 @@ impl Housekeeper {
         config: &Config,
     ) {
         self.yield_to_user(work, config);
-        let pressure = snapshot.stress();
+        let pressure = snapshot.memory.max(snapshot.thermal);
         let now = Instant::now();
         self.calm_since = if pressure == Stress::Calm { Some(self.calm_since.unwrap_or(now)) } else { None };
         if snapshot.thermal != Stress::Calm {
             self.last_heated = Some(now);
         }
         let still_cooling = self.last_heated.is_some_and(|at| now - at < config.agent_release_after());
-        let all_work_yields = still_cooling || snapshot.user_cores_saturated() || snapshot.is_thrashing(config);
+        let user_cores_busy = snapshot.user_cores_saturated();
+        let all_work_yields = still_cooling || user_cores_busy || snapshot.is_thrashing(config);
         let next = next_mode(self.mode, pressure, self.calm_since.map(|since| now - since), config.agent_release_after(), now);
-        let background = match next {
-            Mode::FullSpeed => Vec::new(),
-            Mode::Background { .. } => to_background(work, all_work_yields, idle, taking_their_turn, waiting_their_turn),
+        let background = match (next, user_cores_busy) {
+            (Mode::FullSpeed, false) => Vec::new(),
+            _ => to_background(work, all_work_yields, idle, taking_their_turn, waiting_their_turn),
         };
         let full_speed: Vec<u32> = work.everything.iter().filter(|pid| !background.contains(pid)).copied().collect();
         let moved = self.set_background(&background, true);
         let restored = self.set_background(&full_speed, false);
+        let was_in_background = self.in_background;
         self.in_background = background.len();
-        let fields = json!({
-            "pressure": pressure.label(),
-            "scope": if all_work_yields { "all" } else { "idle" },
-            "moved": moved,
-            "restored": restored,
-        });
-        match (self.mode, next) {
-            (Mode::FullSpeed, Mode::Background { .. }) if !all_work_yields => log(
-                "agent_work_to_background",
-                &format!(
+        if was_in_background == 0 && !background.is_empty() {
+            self.background_since = Some(now);
+            let reported_pressure = snapshot.stress();
+            let fields = json!({
+                "pressure": reported_pressure.label(),
+                "scope": if all_work_yields { "all" } else { "idle" },
+                "moved": moved,
+                "restored": restored,
+            });
+            let message = if !all_work_yields {
+                format!(
                     "pressure {}: agent processes idle for {} now run in the background, so their memory is \
                      reclaimed before yours; busy agent work keeps every core",
-                    pressure.label(),
+                    reported_pressure.label(),
                     friendly_duration(config.agent_idle()),
-                ),
-                fields,
-            ),
-            (Mode::FullSpeed, Mode::Background { .. }) => log(
-                "agent_work_to_background",
-                &format!(
+                )
+            } else if pressure == Stress::Calm {
+                format!(
+                    "performance cores saturated: {moved} agent processes now run in the background on the \
+                     efficiency cores"
+                )
+            } else {
+                format!(
                     "pressure {}: {moved} agent processes now run in the background on the efficiency cores, and \
                      their memory is reclaimed before yours",
-                    pressure.label(),
-                ),
-                fields,
-            ),
-            (Mode::Background { since }, Mode::FullSpeed) => log(
+                    reported_pressure.label(),
+                )
+            };
+            log("agent_work_to_background", &message, fields);
+        } else if was_in_background > 0 && background.is_empty() {
+            let since = self.background_since.take().unwrap_or(now);
+            let reason = if matches!(self.mode, Mode::Background { .. }) && next == Mode::FullSpeed {
+                format!("calm for {}", friendly_duration(config.agent_release_after()))
+            } else {
+                "performance cores calm".to_string()
+            };
+            log(
                 "agent_work_to_full_speed",
                 &format!(
-                    "calm for {}: {restored} agent processes back to full speed after {} in the background",
-                    friendly_duration(config.agent_release_after()),
+                    "{reason}: {restored} agent processes back to full speed after {} in the background",
                     friendly_duration(now - since),
                 ),
                 json!({ "restored": restored, "background_seconds": (now - since).as_secs() }),
-            ),
-            _ => {}
+            );
         }
         self.mode = next;
     }
@@ -230,10 +249,24 @@ mod tests {
     }
 
     #[test]
-    fn saturated_efficiency_cores_leave_busy_agent_work_free_to_use_idle_performance_cores() {
+    fn saturated_performance_cores_move_agent_work_only_while_they_read_saturated_and_leave_idle_work_out_afterward() {
         let mut housekeeper = Housekeeper::new(true);
-        housekeeper.tend(&work(&[10, 11]), &saturated("efficiency"), &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &Config::default());
-        assert_eq!(housekeeper.in_background(), 0, "agent work saturating the efficiency cores would hold itself there");
+        let idle = HashSet::from([11]);
+        let config = Config::default();
+        housekeeper.tend(&work(&[10, 11]), &saturated("performance"), &idle, &BTreeSet::new(), &BTreeSet::new(), &config);
+        let while_saturated = housekeeper.in_background();
+        housekeeper.tend(&work(&[10, 11]), &calm(), &idle, &BTreeSet::new(), &BTreeSet::new(), &config);
+        assert_eq!((while_saturated, housekeeper.in_background()), (2, 0));
+        assert_eq!(housekeeper.mode, Mode::FullSpeed);
+    }
+
+    #[test]
+    fn saturated_efficiency_cores_leave_all_agent_work_alone_when_memory_and_heat_are_calm() {
+        let mut housekeeper = Housekeeper::new(true);
+        let idle = HashSet::from([11]);
+        housekeeper.tend(&work(&[10, 11]), &saturated("efficiency"), &idle, &BTreeSet::new(), &BTreeSet::new(), &Config::default());
+        assert_eq!(housekeeper.in_background(), 0);
+        assert_eq!(housekeeper.mode, Mode::FullSpeed);
     }
 
     #[test]

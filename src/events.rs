@@ -5,7 +5,7 @@ use dispatch2::{
     _dispatch_source_type_signal, _dispatch_source_type_timer, dispatch_source_memorypressure_flags_t,
     dispatch_source_type_t,
 };
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue,
@@ -73,7 +73,7 @@ fn watch_signal(
 fn watch_thermal_state(agent: &Rc<RefCell<Agent>>) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
     let agent = Rc::clone(agent);
     let block = RcBlock::new(move |_: NonNull<NSNotification>| {
-        agent.borrow_mut().wake("a thermal state change");
+        autoreleasepool(|_| agent.borrow_mut().wake_on_thermal_change());
     });
     unsafe {
         NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
@@ -96,7 +96,7 @@ fn main_queue_source(
     handler: impl Fn() + 'static,
 ) -> DispatchRetained<DispatchSource> {
     let source = unsafe { DispatchSource::new(kind, handle, mask, Some(DispatchQueue::main())) };
-    let block = RcBlock::new(handler);
+    let block = RcBlock::new(move || autoreleasepool(|_| handler()));
     unsafe { source.set_event_handler_with_block(RcBlock::as_ptr(&block)) };
     source.resume();
     source
