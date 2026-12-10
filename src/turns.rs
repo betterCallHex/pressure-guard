@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::system::{self, AgentWork, Snapshot, Stress};
+use crate::system::{self, AgentWork, Probe, Snapshot, Stress};
 use crate::friendly_duration;
 use crate::journal::log;
 use serde_json::{json, Value};
@@ -33,6 +33,7 @@ enum Memory {
     Short,
     Churning,
     Roomy,
+    Calm,
 }
 
 #[derive(Debug, Default)]
@@ -67,7 +68,7 @@ impl Turns {
         }
     }
 
-    pub fn tend(&mut self, work: &AgentWork, snapshot: &Snapshot, activity: Activity, config: &Config) {
+    pub fn tend(&mut self, work: &AgentWork, snapshot: &Snapshot, activity: Activity, probe: &Probe, config: &Config) {
         let memory = memory_reading(snapshot, config);
         self.short = config.turn().is_some() && memory == Memory::Short;
         let Some(turn) = config.turn().filter(|_| self.short || self.rota.is_some()) else {
@@ -77,13 +78,13 @@ impl Turns {
         let now = Instant::now();
         let jobs = Jobs {
             alive: work.everything.iter().copied().collect(),
-            heavy: heavy_busy_jobs(work, &activity.active, &self.held, config),
+            heavy: heavy_busy_jobs(work, &activity.active, &self.held, probe, config),
             held: self.held.clone(),
             gone_quiet: activity.gone_quiet,
         };
         let before = self.rota.take();
         let after = next_rota(before.clone(), &jobs, memory, turn, now);
-        announce(before.as_ref(), after.as_ref(), snapshot, turn, now);
+        announce(before.as_ref(), after.as_ref(), snapshot, probe, turn, now);
         self.hold_only(after.as_ref().map(|rota| rota.waiting().iter().copied().collect()).unwrap_or_default());
         self.rota = after;
     }
@@ -138,13 +139,19 @@ fn is_short(snapshot: &Snapshot, config: &Config) -> bool {
     snapshot.memory == Stress::Critical || snapshot.is_thrashing(config)
 }
 
-fn heavy_busy_jobs(work: &AgentWork, active: &HashSet<u32>, held: &BTreeSet<u32>, config: &Config) -> Vec<u32> {
+fn heavy_busy_jobs(
+    work: &AgentWork,
+    active: &HashSet<u32>,
+    held: &BTreeSet<u32>,
+    probe: &Probe,
+    config: &Config,
+) -> Vec<u32> {
     let agents: BTreeSet<u32> = work.agents.iter().map(|(pid, _)| *pid).collect();
     let mut jobs: Vec<(u64, u32)> = work
         .everything
         .iter()
         .filter(|pid| !agents.contains(pid) && active.contains(pid) && !held.contains(pid))
-        .filter_map(|pid| Some((system::memory_footprint(*pid)?, *pid)))
+        .filter_map(|pid| Some((probe.memory_footprint(*pid)?, *pid)))
         .filter(|(footprint, pid)| config.takes_turns_from(*footprint) && !system::started_by_an_interactive_shell(*pid))
         .collect();
     jobs.sort_by(|left, right| right.cmp(left));
@@ -155,7 +162,10 @@ fn memory_reading(snapshot: &Snapshot, config: &Config) -> Memory {
     if is_short(snapshot, config) {
         return Memory::Short;
     }
-    if config.is_repacking(snapshot.repacked_megabytes_per_second) { Memory::Churning } else { Memory::Roomy }
+    if config.is_repacking(snapshot.repacked_megabytes_per_second) || config.is_spilling(snapshot.swapping) {
+        return Memory::Churning;
+    }
+    if snapshot.memory == Stress::Calm { Memory::Calm } else { Memory::Roomy }
 }
 
 fn next_rota(rota: Option<Rota>, jobs: &Jobs, memory: Memory, turn: Duration, now: Instant) -> Option<Rota> {
@@ -166,7 +176,8 @@ fn next_rota(rota: Option<Rota>, jobs: &Jobs, memory: Memory, turn: Duration, no
     rota.queue = rota.queue_with(jobs, short);
     match (memory, now >= rota.settled_from) {
         (Memory::Short, true) => rota.narrow(now),
-        (Memory::Roomy, _) => rota.widen(turn, now),
+        (Memory::Roomy, _) => rota.widen(settling_time(turn), now),
+        (Memory::Calm, _) => rota.widen(settling_time(turn).min(SETTLES_AFTER_HOLDING), now),
         _ => rota.roomy_since = None,
     }
     if !short && rota.waiting().is_empty() {
@@ -216,14 +227,14 @@ impl Rota {
         self.settled_from = now + SETTLES_AFTER_HOLDING;
     }
 
-    fn widen(&mut self, turn: Duration, now: Instant) {
+    fn widen(&mut self, settle: Duration, now: Instant) {
         let roomy_since = *self.roomy_since.get_or_insert(now);
-        if now - roomy_since < settling_time(turn) {
+        if now - roomy_since < settle {
             return;
         }
         self.running_at_once *= 2;
         self.roomy_since = Some(now);
-        self.settled_from = now + settling_time(turn);
+        self.settled_from = now + settle;
     }
 
     fn pass_the_turn(&mut self, jobs: &Jobs, turn: Duration, now: Instant) {
@@ -249,7 +260,7 @@ fn half(jobs: usize) -> usize {
     (jobs / 2).max(1)
 }
 
-fn announce(before: Option<&Rota>, after: Option<&Rota>, snapshot: &Snapshot, turn: Duration, now: Instant) {
+fn announce(before: Option<&Rota>, after: Option<&Rota>, snapshot: &Snapshot, probe: &Probe, turn: Duration, now: Instant) {
     match (before, after) {
         (None, Some(rota)) => log(
             "turns_started",
@@ -265,8 +276,8 @@ fn announce(before: Option<&Rota>, after: Option<&Rota>, snapshot: &Snapshot, tu
                 "memory_pressure": snapshot.memory.label(),
                 "repacked_mb_per_second": snapshot.repacked_megabytes_per_second.round(),
                 "turn_seconds": turn.as_secs(),
-                "running": describe_jobs(rota.running()),
-                "waiting": describe_jobs(rota.waiting()),
+                "running": describe_jobs(rota.running(), probe),
+                "waiting": describe_jobs(rota.waiting(), probe),
             }),
         ),
         (Some(earlier), Some(rota)) if earlier.running_at_once != rota.running_at_once => log(
@@ -278,8 +289,8 @@ fn announce(before: Option<&Rota>, after: Option<&Rota>, snapshot: &Snapshot, tu
             ),
             json!({
                 "repacked_mb_per_second": snapshot.repacked_megabytes_per_second.round(),
-                "running": describe_jobs(rota.running()),
-                "waiting": describe_jobs(rota.waiting()),
+                "running": describe_jobs(rota.running(), probe),
+                "waiting": describe_jobs(rota.waiting(), probe),
             }),
         ),
         (Some(earlier), None) => log(
@@ -294,10 +305,10 @@ fn announce(before: Option<&Rota>, after: Option<&Rota>, snapshot: &Snapshot, tu
     }
 }
 
-fn describe_jobs(pids: &[u32]) -> Vec<Value> {
+fn describe_jobs(pids: &[u32], probe: &Probe) -> Vec<Value> {
     pids.iter()
         .map(|pid| {
-            let megabytes = system::memory_footprint(*pid).map(|bytes| bytes >> 20);
+            let megabytes = probe.memory_footprint(*pid).map(|bytes| bytes >> 20);
             json!({ "pid": pid, "name": system::process_name(*pid), "footprint_mb": megabytes })
         })
         .collect()
@@ -440,11 +451,29 @@ mod tests {
     }
 
     #[test]
-    fn memory_has_room_only_once_the_compressor_calms_down() {
+    fn memory_has_room_only_once_the_compressor_and_swap_spill_calm_down() {
         let config = Config::default();
         let paused_spill = reading(Stress::Elevated, 6500.0, Swapping::default());
-        let calm = reading(Stress::Elevated, 250.0, Swapping::default());
-        assert_eq!((memory_reading(&paused_spill, &config), memory_reading(&calm, &config)), (Memory::Churning, Memory::Roomy));
+        let spilling = reading(Stress::Elevated, 300.0, Swapping { in_mb_per_second: 0.0, out_mb_per_second: 40.0 });
+        let calm_elevated = reading(Stress::Elevated, 250.0, Swapping::default());
+        let calm_normal = reading(Stress::Calm, 250.0, Swapping::default());
+        assert_eq!(memory_reading(&paused_spill, &config), Memory::Churning);
+        assert_eq!(memory_reading(&spilling, &config), Memory::Churning);
+        assert_eq!(memory_reading(&calm_elevated, &config), Memory::Roomy);
+        assert_eq!(memory_reading(&calm_normal, &config), Memory::Calm);
+    }
+
+    #[test]
+    fn normal_memory_pressure_widens_turns_faster_than_elevated_pressure() {
+        let start = Instant::now();
+        let turn = Duration::from_secs(30);
+        let all = [10, 11, 12, 13];
+        let rota = Rota { running_at_once: 1, ..Rota::starting(&all, start) };
+        let after_one_sec = |memory| {
+            let r = next_rota(Some(rota.clone()), &jobs(&[10], &[11, 12, 13]), memory, turn, start + Duration::from_secs(1)).unwrap();
+            next_rota(Some(r), &jobs(&[10], &[11, 12, 13]), memory, turn, start + Duration::from_secs(4)).unwrap().running_at_once
+        };
+        assert_eq!((after_one_sec(Memory::Roomy), after_one_sec(Memory::Calm)), (1, 2));
     }
 
     #[test]

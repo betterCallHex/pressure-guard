@@ -86,6 +86,8 @@ pub fn describe_saturation(clusters: &[String]) -> String {
 
 pub struct Probe {
     tracked: HashMap<u32, Tracked>,
+    table: HashMap<u32, ProcessEntry>,
+    apps: HashSet<u32>,
     user_id: u32,
     own_pid: u32,
     timebase: MachTimebase,
@@ -128,6 +130,8 @@ struct Tracked {
     page_faults: u32,
     page_ins: u64,
     page_ins_per_second: f64,
+    footprint_bytes: u64,
+    reaped_children: bool,
     responsible: u32,
     read_at: Instant,
     cpu_percent: f32,
@@ -184,6 +188,8 @@ struct ResourceUsage {
     disk_bytes: u64,
     page_faults: u32,
     page_ins: u64,
+    footprint_bytes: u64,
+    reaped_children: bool,
 }
 
 unsafe extern "C" {
@@ -200,6 +206,8 @@ impl Probe {
         unsafe { mach_timebase_info(&mut timebase) };
         Probe {
             tracked: HashMap::new(),
+            table: HashMap::new(),
+            apps: HashSet::new(),
             user_id: unsafe { libc::getuid() },
             own_pid: std::process::id(),
             timebase,
@@ -216,10 +224,15 @@ impl Probe {
 
     pub fn sample(&mut self, config: &Config, throttled: &BTreeSet<u32>) -> Snapshot {
         let now = Instant::now();
-        let table = process_table();
-        self.tracked = table
+        self.table = process_table()
+            .into_iter()
+            .filter(|(pid, entry)| entry.user_id == self.user_id && *pid != self.own_pid)
+            .collect();
+        self.apps = app_pids();
+        self.tracked = self
+            .table
             .iter()
-            .filter(|(pid, entry)| entry.user_id == self.user_id && **pid != self.own_pid && entry.parent != self.own_pid)
+            .filter(|(_, entry)| entry.parent != self.own_pid)
             .filter_map(|(pid, _)| self.measure(*pid, now, config).map(|tracked| (*pid, tracked)))
             .collect();
         let busy: Vec<u32> = self
@@ -228,8 +241,7 @@ impl Probe {
             .filter(|(pid, tracked)| tracked.cpu_percent >= config.lowest_trigger_cpu_percent() || throttled.contains(pid))
             .map(|(pid, _)| *pid)
             .collect();
-        let apps = if busy.is_empty() { HashSet::new() } else { app_pids() };
-        let processes = busy.into_iter().map(|pid| self.describe(pid, now, &table, &apps)).collect();
+        let processes = busy.into_iter().map(|pid| self.describe(pid, now, &self.table, &self.apps)).collect();
         let repacked_megabytes_per_second = self.repacked_megabytes_per_second();
         let swapping = self.swapping();
         Snapshot {
@@ -240,6 +252,18 @@ impl Probe {
             saturated_clusters: self.saturated_clusters(config),
             processes,
         }
+    }
+
+    pub fn agent_work(&self, config: &Config) -> AgentWork {
+        agent_work_in(
+            &self.table,
+            |pid| self.tracked.get(&pid).map_or_else(|| has_reaped_children(pid), |tracked| tracked.reaped_children),
+            config,
+        )
+    }
+
+    pub fn memory_footprint(&self, pid: u32) -> Option<u64> {
+        self.tracked.get(&pid).map(|tracked| tracked.footprint_bytes).or_else(|| memory_footprint(pid))
     }
 
     pub fn idle_pids(&self, config: &Config) -> HashSet<u32> {
@@ -312,7 +336,7 @@ impl Probe {
     pub fn app_page_ins(&self, agent_work: &[u32]) -> (f64, Vec<PagingApp>) {
         const APPS_NAMED: usize = 3;
         let readings = self.tracked.iter().map(|(pid, tracked)| (*pid, tracked.responsible, tracked.page_ins_per_second));
-        let by_app = page_ins_by_app(readings, &app_pids(), agent_work);
+        let by_app = page_ins_by_app(readings, &self.apps, agent_work);
         let total = by_app.values().fold(0.0, |sum, rate| sum + rate).round();
         let mut paging: Vec<PagingApp> = by_app
             .into_iter()
@@ -356,6 +380,8 @@ impl Probe {
             page_faults: usage.page_faults,
             page_ins: usage.page_ins,
             page_ins_per_second,
+            footprint_bytes: usage.footprint_bytes,
+            reaped_children: usage.reaped_children,
             responsible: previous.map_or_else(|| responsible_pid(pid), |previous| previous.responsible),
             read_at: now,
             cpu_percent,
@@ -430,6 +456,8 @@ fn resource_usage(pid: u32) -> Option<ResourceUsage> {
         disk_bytes: usage.ri_diskio_bytesread + usage.ri_diskio_byteswritten,
         page_faults: page_faults(pid),
         page_ins: usage.ri_pageins,
+        footprint_bytes: usage.ri_phys_footprint,
+        reaped_children: usage.ri_child_elapsed_abstime > 0,
     })
 }
 
@@ -618,7 +646,7 @@ fn is_platform_binary(pid: u32) -> bool {
     status == 0 && flags & CS_PLATFORM_BINARY != 0
 }
 
-fn memory_pressure(early_free_percent: i32, thrashing: bool) -> Stress {
+pub fn memory_pressure(early_free_percent: i32, thrashing: bool) -> Stress {
     let kernel_level = sysctl_number(c"kern.memorystatus_vm_pressure_level");
     memory_stress(kernel_level, free_memory_percent(), early_free_percent, thrashing)
 }
@@ -639,7 +667,7 @@ pub fn free_memory_percent() -> Option<i32> {
     sysctl_number(c"kern.memorystatus_level")
 }
 
-fn thermal_state() -> Stress {
+pub fn thermal_state() -> Stress {
     heat(NSProcessInfo::processInfo().thermalState())
 }
 
@@ -692,20 +720,28 @@ pub fn agent_work(config: &Config) -> AgentWork {
     let own_pid = std::process::id();
     let table: HashMap<u32, ProcessEntry> =
         process_table().into_iter().filter(|(pid, entry)| entry.user_id == user_id && *pid != own_pid).collect();
+    agent_work_in(&table, has_reaped_children, config)
+}
+
+fn agent_work_in(
+    table: &HashMap<u32, ProcessEntry>,
+    reaped_children: impl Fn(u32) -> bool,
+    config: &Config,
+) -> AgentWork {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (pid, entry) in &table {
+    for (pid, entry) in table {
         children.entry(entry.parent).or_default().push(*pid);
     }
     let agents: Vec<(u32, String)> =
         table.keys().filter_map(|pid| Some((*pid, agent_program(*pid, &process_path(*pid), config)?))).collect();
     let members: Vec<u32> = agents.iter().flat_map(|(pid, _)| descendants(*pid, &children)).collect();
     let started_by_agents =
-        table.keys().filter(|pid| is_marked_as_agent_work(**pid, config) && !made_by_apple(**pid, &table));
+        table.keys().filter(|pid| is_marked_as_agent_work(**pid, config) && !made_by_apple(**pid, table));
     let everything: Vec<u32> =
         members.iter().chain(started_by_agents).copied().collect::<BTreeSet<u32>>().into_iter().collect();
     let starters = everything
         .iter()
-        .filter(|pid| children.contains_key(pid) || has_reaped_children(**pid))
+        .filter(|pid| children.contains_key(pid) || reaped_children(**pid))
         .copied()
         .chain(agents.iter().map(|(pid, _)| *pid))
         .collect();
