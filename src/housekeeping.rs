@@ -66,40 +66,19 @@ impl Housekeeper {
         self.in_background = background.len();
         if was_in_background == 0 && !background.is_empty() {
             self.background_since = Some(now);
-            let reported_pressure = snapshot.stress();
-            let fields = json!({
-                "pressure": reported_pressure.label(),
-                "scope": if all_work_yields { "all" } else { "idle" },
-                "moved": moved,
-                "restored": restored,
-            });
-            let message = if !all_work_yields {
-                format!(
-                    "pressure {}: agent processes idle for {} now run in the background, so their memory is \
-                     reclaimed before yours; busy agent work keeps every core",
-                    reported_pressure.label(),
-                    friendly_duration(config.agent_idle()),
-                )
-            } else if pressure == Stress::Calm {
-                format!(
-                    "performance cores saturated: {moved} agent processes now run in the background on the \
-                     efficiency cores"
-                )
-            } else {
-                format!(
-                    "pressure {}: {moved} agent processes now run in the background on the efficiency cores, and \
-                     their memory is reclaimed before yours",
-                    reported_pressure.label(),
-                )
-            };
-            log("agent_work_to_background", &message, fields);
+            log(
+                "agent_work_to_background",
+                &background_message(pressure, all_work_yields, user_cores_busy, moved, config.agent_idle()),
+                json!({
+                    "pressure": pressure.label(),
+                    "scope": if all_work_yields { "all" } else { "idle" },
+                    "moved": moved,
+                    "restored": restored,
+                }),
+            );
         } else if was_in_background > 0 && background.is_empty() {
             let since = self.background_since.take().unwrap_or(now);
-            let reason = if matches!(self.mode, Mode::Background { .. }) && next == Mode::FullSpeed {
-                format!("calm for {}", friendly_duration(config.agent_release_after()))
-            } else {
-                "performance cores calm".to_string()
-            };
+            let reason = full_speed_reason(self.mode, next, config.agent_release_after(), config.agent_idle());
             log(
                 "agent_work_to_full_speed",
                 &format!(
@@ -166,6 +145,34 @@ fn to_background(
     }
     let idle_and_starting_nothing = |pid: &u32| idle.contains(pid) && !work.starters.contains(pid);
     work.everything.iter().filter(|pid| waiting_their_turn.contains(pid) || idle_and_starting_nothing(pid)).copied().collect()
+}
+
+fn background_message(pressure: Stress, all_work_yields: bool, user_cores_busy: bool, moved: usize, idle_for: Duration) -> String {
+    if !all_work_yields {
+        return format!(
+            "pressure {}: agent processes idle for {} now run in the background, so their memory is reclaimed \
+             before yours; busy agent work keeps every core",
+            pressure.label(),
+            friendly_duration(idle_for),
+        );
+    }
+    if pressure != Stress::Calm {
+        return format!(
+            "pressure {}: {moved} agent processes now run in the background on the efficiency cores, and their \
+             memory is reclaimed before yours",
+            pressure.label(),
+        );
+    }
+    let cause = if user_cores_busy { "performance cores saturated" } else { "still cooling down" };
+    format!("{cause}: {moved} agent processes now run in the background on the efficiency cores")
+}
+
+fn full_speed_reason(current: Mode, next: Mode, release_after: Duration, idle_for: Duration) -> String {
+    match (current, next) {
+        (Mode::Background { .. }, Mode::FullSpeed) => format!("calm for {}", friendly_duration(release_after)),
+        (Mode::Background { .. }, _) => format!("no agent process idle for {}", friendly_duration(idle_for)),
+        _ => "performance cores calm".to_string(),
+    }
 }
 
 fn next_mode(current: Mode, pressure: Stress, calm_for: Option<Duration>, release_after: Duration, now: Instant) -> Mode {
@@ -289,6 +296,23 @@ mod tests {
         housekeeper.tend(&busy, &hot, &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &config);
         housekeeper.tend(&busy, &calm(), &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &config);
         assert_eq!(housekeeper.in_background(), 2);
+    }
+
+    #[test]
+    fn work_moved_while_heat_cools_down_is_logged_as_cooling_and_not_as_saturated_cores() {
+        let cooling = background_message(Stress::Calm, true, false, 2, RELEASE);
+        let saturated = background_message(Stress::Calm, true, true, 2, RELEASE);
+        assert!(cooling.starts_with("still cooling down: 2 agent processes"), "{cooling}");
+        assert!(saturated.starts_with("performance cores saturated: 2 agent processes"), "{saturated}");
+    }
+
+    #[test]
+    fn work_released_while_memory_is_still_tight_is_not_blamed_on_calm_performance_cores() {
+        let background = Mode::Background { since: Instant::now() };
+        let still_tight = full_speed_reason(background, background, RELEASE, RELEASE);
+        let cores_calm = full_speed_reason(Mode::FullSpeed, Mode::FullSpeed, RELEASE, RELEASE);
+        assert!(still_tight.starts_with("no agent process idle for"), "{still_tight}");
+        assert_eq!(cores_calm, "performance cores calm");
     }
 
     fn saturated(cluster: &str) -> Snapshot {

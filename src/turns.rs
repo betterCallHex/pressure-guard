@@ -288,7 +288,9 @@ fn announce(before: Option<&Rota>, after: Option<&Rota>, snapshot: &Snapshot, pr
                 rota.waiting().len(),
             ),
             json!({
+                "memory_pressure": snapshot.memory.label(),
                 "repacked_mb_per_second": snapshot.repacked_megabytes_per_second.round(),
+                "swapped": snapshot.swapping,
                 "running": describe_jobs(rota.running(), probe),
                 "waiting": describe_jobs(rota.waiting(), probe),
             }),
