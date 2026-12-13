@@ -54,10 +54,10 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 | `memory_user` | memory pressure turned critical; one per project, biggest first | `directory`, `bytes`, `programs[{name, bytes}]` |
 | `scan_interval` | the interval changed | `seconds` |
 | `agent_yields` | a new agent got `nice` | `pid`, `name`, `nice` |
-| `agent_work_to_background` | agent work moved to background mode | `pressure`, `scope` (`idle`: only idle work; `all`: heat in the last `agent_release_after_seconds`, or saturated performance cores or thrashing in this reading), `moved`, `restored` |
-| `agent_work_to_full_speed` | a calm `agent_release_after_seconds` passed | `restored`, `background_seconds` |
+| `agent_work_to_background` | the first agent processes entered background mode after none were there | `pressure` (memory and heat only), `scope` (`idle`: only idle work; `all`: heat in the last `agent_release_after_seconds`, or saturated performance cores or thrashing in this reading), `moved`, `restored` |
+| `agent_work_to_full_speed` | the last agent processes left background mode: a calm `agent_release_after_seconds` passed, the performance cores stopped reading saturated, or the mode stays in the background (under pressure, or less than a calm `agent_release_after_seconds` since) with no agent process idle | `restored`, `background_seconds` |
 | `turns_started` | memory short: memory-heavy jobs take turns | `memory_pressure`, `repacked_mb_per_second`, `turn_seconds`, `running[]`, `waiting[]` (each `{pid, name, footprint_mb}`) |
-| `turns_resized` | the number running at once changed | `repacked_mb_per_second`, `running[]`, `waiting[]` |
+| `turns_resized` | the number running at once changed | `memory_pressure`, `repacked_mb_per_second`, `swapped`, `running[]`, `waiting[]` |
 | `turns_ended` | memory has room again | `after_seconds` |
 | | | Turn events fire only when turns start, end, or change how many run at once. Jobs that join the queue in between (only while memory is short) show only in each sample's `agent_work.waiting_their_turn`, so a sample can list more jobs waiting than the last turn event did |
 | `turns_recovered` | start-up resumed jobs a previous run left held | `resumed` |

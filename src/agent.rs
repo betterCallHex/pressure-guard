@@ -22,6 +22,8 @@ pub struct Agent {
     housekeeper: Housekeeper,
     turns: Turns,
     thrashing: bool,
+    memory: Stress,
+    thermal: Stress,
     condition: String,
     timer: Option<DispatchRetained<DispatchSource>>,
     scan_interval: Option<Duration>,
@@ -48,6 +50,8 @@ impl Agent {
             housekeeper,
             turns,
             thrashing: false,
+            memory: Stress::Calm,
+            thermal: Stress::Calm,
             condition: String::new(),
             timer: None,
             scan_interval: None,
@@ -80,13 +84,24 @@ impl Agent {
         self.scan_after(delay);
     }
 
+    pub fn wake_on_thermal_change(&mut self) {
+        if system::thermal_state() != self.thermal {
+            self.wake("a thermal state change");
+        }
+    }
+
     pub fn watch_memory(&mut self) {
         let repacked_megabytes_per_second = self.probe.repacked_megabytes_per_second();
         let thrashing = self.config.is_thrashing(repacked_megabytes_per_second, self.probe.swapping());
-        let began = thrashing && !self.thrashing;
+        let pressure = system::memory_pressure(self.config.early_memory_free_percent, thrashing);
+        let reason = memory_wake_reason(self.thrashing, self.memory, thrashing, pressure);
         self.thrashing = thrashing;
-        if began && self.scan_interval.is_none_or(|interval| interval > MEMORY_WATCH_INTERVAL) {
-            self.wake("memory starting to thrash");
+        self.memory = pressure;
+        let Some(reason) = reason else {
+            return;
+        };
+        if self.scan_interval.is_none_or(|interval| interval > MEMORY_WATCH_INTERVAL) || pressure == Stress::Critical {
+            self.wake(reason);
         }
     }
 
@@ -99,16 +114,19 @@ impl Agent {
         }
         let throttled = self.enforcer.throttled();
         let snapshot = self.probe.sample(&self.config, &throttled);
+        self.thrashing = snapshot.is_thrashing(&self.config);
+        self.memory = snapshot.memory;
+        self.thermal = snapshot.thermal;
         self.log_condition(&snapshot);
         let plan = policy::decide(&snapshot, &self.config, &throttled);
         self.enforcer.apply(&plan);
         let idle = self.probe.idle_pids(&self.config);
-        let work = system::agent_work(&self.config);
+        let work = self.probe.agent_work(&self.config);
         let activity = Activity {
             active: self.probe.active_pids(),
             gone_quiet: self.probe.pids_idle_for(turns::QUIET_RUNNER_LOSES_ITS_TURN_AFTER),
         };
-        self.turns.tend(&work, &snapshot, activity, &self.config);
+        self.turns.tend(&work, &snapshot, activity, &self.probe, &self.config);
         self.housekeeper.tend(
             &work,
             &snapshot,
@@ -278,6 +296,16 @@ fn log_biggest_memory_users() {
     }
 }
 
+fn memory_wake_reason(was_thrashing: bool, was_pressure: Stress, thrashing: bool, pressure: Stress) -> Option<&'static str> {
+    if thrashing && !was_thrashing {
+        Some("memory starting to thrash")
+    } else if pressure > was_pressure {
+        Some("a memory pressure change")
+    } else {
+        None
+    }
+}
+
 fn delay_before_scan(since_last_scan: Option<Duration>) -> Duration {
     since_last_scan.map_or(Duration::ZERO, |elapsed| MIN_SCAN_GAP.saturating_sub(elapsed))
 }
@@ -291,5 +319,14 @@ mod tests {
         assert_eq!(delay_before_scan(None), Duration::ZERO);
         assert_eq!(delay_before_scan(Some(Duration::from_millis(200))), Duration::from_millis(800));
         assert_eq!(delay_before_scan(Some(Duration::from_secs(5))), Duration::ZERO);
+    }
+
+    #[test]
+    fn memory_watcher_wakes_when_thrashing_starts_or_pressure_rises() {
+        assert_eq!(memory_wake_reason(false, Stress::Calm, true, Stress::Elevated), Some("memory starting to thrash"));
+        assert_eq!(memory_wake_reason(false, Stress::Calm, false, Stress::Elevated), Some("a memory pressure change"));
+        assert_eq!(memory_wake_reason(false, Stress::Elevated, false, Stress::Critical), Some("a memory pressure change"));
+        assert_eq!(memory_wake_reason(true, Stress::Elevated, true, Stress::Elevated), None);
+        assert_eq!(memory_wake_reason(false, Stress::Elevated, false, Stress::Calm), None);
     }
 }
