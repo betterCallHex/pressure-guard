@@ -24,6 +24,8 @@ Measured on a 16 GB MacBook Air with about 12 GB free: 8 busy and 6 idle agent j
 | Swap written | 5.1 and 6.2 GB | 1.1 and 0.2 GB |
 | Agent work done (rounds a second) | 2.0 and 1.0 | 59 and 74 |
 
+Memory turns also start before the compressor threshold when pressure is elevated and swap-out is active, so heavy jobs yield as soon as the Mac is already spilling memory.
+
 **When heat or busy performance cores get tight, all agent work moves to the background.** Background mode runs agent work on the efficiency cores, so the Mac cools and the performance cores stay free for you. Agents keep running every command. Once the thermal state reaches *serious*, it lasts until a calm minute has passed (`agent_release_after_seconds`): a fanless Air pays for heat minutes later. *Fair* does not count: an Air rests there under light load, so counting it kept agent work on the efficiency cores on a Mac that was barely busy. While the performance cores read 90% busy (`busy_cpu_percent`), it lasts only for that reading: holding it a minute after each busy reading kept agent work on the efficiency cores while the performance cores sat more than half idle, and your apps' lag stayed under 7 ms even on busy readings.
 
 **Never touched otherwise:** every app, including menu-bar apps, and everything an app launched: Terminal builds, dev servers, browser tabs, call audio. macOS's own ownership records ("responsible process") decide this. Also never touched: anything that isn't part of macOS, such as Homebrew services (Postgres, Redis), VPN extensions and other third-party daemons; the `protect` list (AirDrop, Handoff, Universal Control, calls, Siri, accessibility); and anything owned by root.

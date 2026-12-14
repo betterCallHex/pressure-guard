@@ -54,6 +54,15 @@ pub struct Snapshot {
     pub processes: Vec<ProcessSample>,
 }
 
+#[derive(Serialize, Debug, Clone, Copy, Default, PartialEq)]
+pub struct ProbeTimings {
+    pub process_table_ms: f64,
+    pub app_pids_ms: f64,
+    pub resource_usage_ms: f64,
+    pub process_descriptions_ms: f64,
+    pub system_counters_ms: f64,
+}
+
 impl Snapshot {
     pub fn stress(&self) -> Stress {
         self.memory.max(self.thermal).max(self.cpu())
@@ -182,6 +191,10 @@ struct MachTimebase {
     denom: u32,
 }
 
+fn elapsed_ms(start: Instant) -> f64 {
+    (start.elapsed().as_secs_f64() * 10_000.0).round() / 10.0
+}
+
 struct ResourceUsage {
     started: u64,
     ticks: u64,
@@ -222,19 +235,26 @@ impl Probe {
         }
     }
 
-    pub fn sample(&mut self, config: &Config, throttled: &BTreeSet<u32>) -> Snapshot {
+    pub fn sample(&mut self, config: &Config, throttled: &BTreeSet<u32>) -> (Snapshot, ProbeTimings) {
         let now = Instant::now();
+        let stage = Instant::now();
         self.table = process_table()
             .into_iter()
             .filter(|(pid, entry)| entry.user_id == self.user_id && *pid != self.own_pid)
             .collect();
+        let process_table_ms = elapsed_ms(stage);
+        let stage = Instant::now();
         self.apps = app_pids();
+        let app_pids_ms = elapsed_ms(stage);
+        let stage = Instant::now();
         self.tracked = self
             .table
             .iter()
             .filter(|(_, entry)| entry.parent != self.own_pid)
             .filter_map(|(pid, _)| self.measure(*pid, now, config).map(|tracked| (*pid, tracked)))
             .collect();
+        let resource_usage_ms = elapsed_ms(stage);
+        let stage = Instant::now();
         let busy: Vec<u32> = self
             .tracked
             .iter()
@@ -242,16 +262,26 @@ impl Probe {
             .map(|(pid, _)| *pid)
             .collect();
         let processes = busy.into_iter().map(|pid| self.describe(pid, now, &self.table, &self.apps)).collect();
+        let process_descriptions_ms = elapsed_ms(stage);
+        let stage = Instant::now();
         let repacked_megabytes_per_second = self.repacked_megabytes_per_second();
         let swapping = self.swapping();
-        Snapshot {
+        let snapshot = Snapshot {
             memory: memory_pressure(config.early_memory_free_percent, config.is_thrashing(repacked_megabytes_per_second, swapping)),
             repacked_megabytes_per_second,
             swapping,
             thermal: thermal_state(),
             saturated_clusters: self.saturated_clusters(config),
             processes,
-        }
+        };
+        let timings = ProbeTimings {
+            process_table_ms,
+            app_pids_ms,
+            resource_usage_ms,
+            process_descriptions_ms,
+            system_counters_ms: elapsed_ms(stage),
+        };
+        (snapshot, timings)
     }
 
     pub fn agent_work(&self, config: &Config) -> AgentWork {
@@ -979,6 +1009,16 @@ pub fn memory_footprint(pid: u32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_timings_serialize_each_stage_for_slow_scan_diagnosis() {
+        let value = serde_json::to_value(ProbeTimings::default()).unwrap();
+        let fields: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            fields,
+            ["app_pids_ms", "process_descriptions_ms", "process_table_ms", "resource_usage_ms", "system_counters_ms"]
+        );
+    }
 
     #[test]
     fn heat_counts_from_serious_since_a_fanless_air_rests_at_fair() {

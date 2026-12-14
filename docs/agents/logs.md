@@ -19,6 +19,8 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 |---|---|
 | `trigger` | `timer`, or what woke the scan (`a memory pressure change`, `a thermal state change`, `memory starting to thrash`) |
 | `scan_ms` | wall time the scan took; the "stays light" budget |
+| `scan_stages_ms` | wall time in preflight, the probe, condition logging, policy, enforcement, agent inventory, turns, housekeeping, reschedule and user-wait stages |
+| `probe_stages_ms` | probe time split into process table, app discovery, resource usage, process descriptions and system counters |
 | `next_scan_seconds` | interval chosen after this scan |
 | `memory.pressure` | `normal`, `elevated` or `critical`, as pressure-guard sees it (kernel level, early free %, or thrashing) |
 | `memory.free_percent` | `kern.memorystatus_level` |
@@ -29,7 +31,7 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 | `cpu_busy_percent` | busy % of each core cluster since the previous scan (`efficiency`, `performance`) |
 | `saturated_clusters` | clusters at or above `busy_cpu_percent` |
 | `busiest_processes` | the three processes using the most CPU since the previous scan (at least 1%): `pid`, `name`, `cpu_percent` (100 = one core), `agent_work`. Only the user's own processes: root's, such as WindowServer and `kernel_task`, are not readable |
-| `user_wait.app_page_ins_per_second` | pages the user's apps (and their helpers) read from disk or swap, a second; a page is 16 KB on Apple silicon (`sysctl hw.pagesize`). Agent work is left out, even when an app launched it. Includes file-backed page-ins, such as an app opening a file |
+| `user_wait.app_page_ins_per_second` | pages the user's apps (and their helpers) read from disk or swap, a second; a page is 16 KB on Apple silicon (`sysctl hw.pagesize`). Agent work is left out, even when an app launched it. Includes file-backed page-ins, such as an app opening a file, so a high value alone does not establish that the user waited; compare swap-ins and `wake_up_lateness` in the same sample |
 | `user_wait.paging_apps` | the three apps paging in the most: `pid`, `name`, `page_ins_per_second` |
 | `user_wait.wake_up_lateness` | a user-interactive QoS thread inside pressure-guard sleeps 50 ms over and over; how late it woke since the previous scan: `wake_ups`, `max_ms`, `mean_ms`, `over_a_frame` (later than 16 ms), `over_100_ms` (a lag the user feels). macOS runs user-interactive work on the performance cores first, as it does the main threads of the user's apps, so saturated efficiency cores alone barely move it. Inside an agent session the guard's background mode stretches its timers to about 90 ms: read it only from the launchd daemon |
 | `agent_work.agents` | agent programs found (`agent_programs`) |
@@ -54,9 +56,9 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 | `memory_user` | memory pressure turned critical; one per project, biggest first | `directory`, `bytes`, `programs[{name, bytes}]` |
 | `scan_interval` | the interval changed | `seconds` |
 | `agent_yields` | a new agent got `nice` | `pid`, `name`, `nice` |
-| `agent_work_to_background` | the first agent processes entered background mode after none were there | `pressure` (memory and heat only), `scope` (`idle`: only idle work; `all`: heat in the last `agent_release_after_seconds`, or saturated performance cores or thrashing in this reading), `moved`, `restored` |
+| `agent_work_to_background` | the first agent processes entered background mode after none were there; `changed` distinguishes a priority change from work that was already backgrounded | `pressure` (memory and heat only), `scope` (`idle`: only idle work; `all`: heat in the last `agent_release_after_seconds`, or saturated performance cores or thrashing in this reading), `requested`, `moved`, `changed`, `restored` |
 | `agent_work_to_full_speed` | the last agent processes left background mode: a calm `agent_release_after_seconds` passed, the performance cores stopped reading saturated, or the mode stays in the background (under pressure, or less than a calm `agent_release_after_seconds` since) with no agent process idle | `restored`, `background_seconds` |
-| `turns_started` | memory short: memory-heavy jobs take turns | `memory_pressure`, `repacked_mb_per_second`, `turn_seconds`, `running[]`, `waiting[]` (each `{pid, name, footprint_mb}`) |
+| `turns_started` | memory short: memory-heavy jobs take turns. This includes critical pressure, thrashing, or elevated pressure with swap-out | `memory_pressure`, `repacked_mb_per_second`, `turn_seconds`, `running[]`, `waiting[]` (each `{pid, name, footprint_mb}`) |
 | `turns_resized` | the number running at once changed | `memory_pressure`, `repacked_mb_per_second`, `swapped`, `running[]`, `waiting[]` |
 | `turns_ended` | memory has room again | `after_seconds` |
 | | | Turn events fire only when turns start, end, or change how many run at once. Jobs that join the queue in between (only while memory is short) show only in each sample's `agent_work.waiting_their_turn`, so a sample can list more jobs waiting than the last turn event did |
@@ -104,6 +106,18 @@ Is pressure-guard itself light? `scan_ms` over the day:
 
 ```sh
 jq -s '[.[] | select(.event=="sample") | .scan_ms] | {scans: length, max: max, mean: (add/length)}' $J
+```
+
+When a scan is slow, compare its wall time with the stage timings:
+
+```sh
+jq -c 'select(.event=="sample" and .scan_ms>100) | {time, scan_ms, scan_stages_ms, probe_stages_ms, agent_work}' $J
+```
+
+Are app page-ins paired with swap-ins or wake-up lateness? Page-ins can also be file reads:
+
+```sh
+jq -c 'select(.event=="sample" and .user_wait.app_page_ins_per_second>500) | {time, app_page_ins_per_second: .user_wait.app_page_ins_per_second, swap_in_mb_per_second: .memory.swapped.in_mb_per_second, wake_up_lateness: .user_wait.wake_up_lateness}' $J
 ```
 
 Which projects hold memory when it runs out:

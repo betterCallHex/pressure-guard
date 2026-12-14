@@ -68,11 +68,20 @@ impl Housekeeper {
             self.background_since = Some(now);
             log(
                 "agent_work_to_background",
-                &background_message(pressure, all_work_yields, user_cores_busy, moved, config.agent_idle()),
+                &background_message(
+                    pressure,
+                    all_work_yields,
+                    user_cores_busy,
+                    moved,
+                    background.len(),
+                    config.agent_idle(),
+                ),
                 json!({
                     "pressure": pressure.label(),
                     "scope": if all_work_yields { "all" } else { "idle" },
+                    "requested": background.len(),
                     "moved": moved,
+                    "changed": moved > 0,
                     "restored": restored,
                 }),
             );
@@ -147,8 +156,21 @@ fn to_background(
     work.everything.iter().filter(|pid| waiting_their_turn.contains(pid) || idle_and_starting_nothing(pid)).copied().collect()
 }
 
-fn background_message(pressure: Stress, all_work_yields: bool, user_cores_busy: bool, moved: usize, idle_for: Duration) -> String {
+fn background_message(
+    pressure: Stress,
+    all_work_yields: bool,
+    user_cores_busy: bool,
+    moved: usize,
+    requested: usize,
+    idle_for: Duration,
+) -> String {
     if !all_work_yields {
+        if moved == 0 {
+            return format!(
+                "pressure {}: {requested} idle agent processes were already in the background; no priority changed",
+                pressure.label(),
+            );
+        }
         return format!(
             "pressure {}: agent processes idle for {} now run in the background, so their memory is reclaimed \
              before yours; busy agent work keeps every core",
@@ -157,6 +179,12 @@ fn background_message(pressure: Stress, all_work_yields: bool, user_cores_busy: 
         );
     }
     if pressure != Stress::Calm {
+        if moved == 0 {
+            return format!(
+                "pressure {}: {requested} agent processes were already in the background; no priority changed",
+                pressure.label(),
+            );
+        }
         return format!(
             "pressure {}: {moved} agent processes now run in the background on the efficiency cores, and their \
              memory is reclaimed before yours",
@@ -164,6 +192,9 @@ fn background_message(pressure: Stress, all_work_yields: bool, user_cores_busy: 
         );
     }
     let cause = if user_cores_busy { "performance cores saturated" } else { "still cooling down" };
+    if moved == 0 {
+        return format!("{cause}: {requested} agent processes were already in the background; no priority changed");
+    }
     format!("{cause}: {moved} agent processes now run in the background on the efficiency cores")
 }
 
@@ -300,10 +331,16 @@ mod tests {
 
     #[test]
     fn work_moved_while_heat_cools_down_is_logged_as_cooling_and_not_as_saturated_cores() {
-        let cooling = background_message(Stress::Calm, true, false, 2, RELEASE);
-        let saturated = background_message(Stress::Calm, true, true, 2, RELEASE);
+        let cooling = background_message(Stress::Calm, true, false, 2, 2, RELEASE);
+        let saturated = background_message(Stress::Calm, true, true, 2, 2, RELEASE);
         assert!(cooling.starts_with("still cooling down: 2 agent processes"), "{cooling}");
         assert!(saturated.starts_with("performance cores saturated: 2 agent processes"), "{saturated}");
+    }
+
+    #[test]
+    fn a_background_transition_with_no_priority_change_says_the_work_was_already_backgrounded() {
+        let message = background_message(Stress::Elevated, true, false, 0, 94, RELEASE);
+        assert_eq!(message, "pressure elevated: 94 agent processes were already in the background; no priority changed");
     }
 
     #[test]
