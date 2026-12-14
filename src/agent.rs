@@ -109,24 +109,40 @@ impl Agent {
         let started = Instant::now();
         self.last_scan = Some(started);
         let trigger = self.woken_by.take().unwrap_or_else(|| "timer".to_string());
+        let stage = Instant::now();
         if Config::modified() != self.config_modified {
             self.reload_config();
         }
         let throttled = self.enforcer.throttled();
-        let snapshot = self.probe.sample(&self.config, &throttled);
+        let preflight_ms = elapsed_ms(stage);
+        let stage = Instant::now();
+        let (snapshot, probe_timings) = self.probe.sample(&self.config, &throttled);
+        let probe_ms = elapsed_ms(stage);
         self.thrashing = snapshot.is_thrashing(&self.config);
         self.memory = snapshot.memory;
         self.thermal = snapshot.thermal;
+        let stage = Instant::now();
         self.log_condition(&snapshot);
+        let condition_logging_ms = elapsed_ms(stage);
+        let stage = Instant::now();
         let plan = policy::decide(&snapshot, &self.config, &throttled);
+        let policy_ms = elapsed_ms(stage);
+        let stage = Instant::now();
         self.enforcer.apply(&plan);
+        let enforcement_ms = elapsed_ms(stage);
+        let stage = Instant::now();
         let idle = self.probe.idle_pids(&self.config);
         let work = self.probe.agent_work(&self.config);
         let activity = Activity {
             active: self.probe.active_pids(),
             gone_quiet: self.probe.pids_idle_for(turns::QUIET_RUNNER_LOSES_ITS_TURN_AFTER),
         };
+        let idle_agent_work = work.everything.iter().filter(|pid| idle.contains(pid)).count();
+        let inventory_ms = elapsed_ms(stage);
+        let stage = Instant::now();
         self.turns.tend(&work, &snapshot, activity, &self.probe, &self.config);
+        let turns_ms = elapsed_ms(stage);
+        let stage = Instant::now();
         self.housekeeper.tend(
             &work,
             &snapshot,
@@ -135,16 +151,33 @@ impl Agent {
             &self.turns.waiting_their_turn(),
             &self.config,
         );
+        let housekeeping_ms = elapsed_ms(stage);
+        let stage = Instant::now();
         let interval = policy::scan_interval(&snapshot, &self.config, &self.enforcer.throttled());
         let interval = self.turns.scan_interval().map_or(interval, |while_taking_turns| while_taking_turns.min(interval));
         self.reschedule(interval);
+        let reschedule_ms = elapsed_ms(stage);
+        let stage = Instant::now();
         let user_wait = self.user_wait(&work);
-        let idle_agent_work = work.everything.iter().filter(|pid| idle.contains(pid)).count();
+        let user_wait_ms = elapsed_ms(stage);
         record(
             "sample",
             json!({
                 "trigger": trigger,
                 "scan_ms": (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
+                "scan_stages_ms": {
+                    "preflight": preflight_ms,
+                    "probe": probe_ms,
+                    "condition_logging": condition_logging_ms,
+                    "policy": policy_ms,
+                    "enforcement": enforcement_ms,
+                    "agent_inventory": inventory_ms,
+                    "turns": turns_ms,
+                    "housekeeping": housekeeping_ms,
+                    "reschedule": reschedule_ms,
+                    "user_wait": user_wait_ms,
+                },
+                "probe_stages_ms": probe_timings,
                 "next_scan_seconds": interval.as_secs(),
                 "memory": {
                     "pressure": snapshot.memory.label(),
@@ -308,6 +341,10 @@ fn memory_wake_reason(was_thrashing: bool, was_pressure: Stress, thrashing: bool
 
 fn delay_before_scan(since_last_scan: Option<Duration>) -> Duration {
     since_last_scan.map_or(Duration::ZERO, |elapsed| MIN_SCAN_GAP.saturating_sub(elapsed))
+}
+
+fn elapsed_ms(start: Instant) -> f64 {
+    (start.elapsed().as_secs_f64() * 10_000.0).round() / 10.0
 }
 
 #[cfg(test)]

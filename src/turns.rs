@@ -136,7 +136,9 @@ pub fn status_report(config: &Config) -> Option<String> {
 }
 
 fn is_short(snapshot: &Snapshot, config: &Config) -> bool {
-    snapshot.memory == Stress::Critical || snapshot.is_thrashing(config)
+    snapshot.memory == Stress::Critical
+        || snapshot.is_thrashing(config)
+        || (snapshot.memory == Stress::Elevated && config.is_spilling(snapshot.swapping))
 }
 
 fn heavy_busy_jobs(
@@ -456,7 +458,7 @@ mod tests {
     fn memory_has_room_only_once_the_compressor_and_swap_spill_calm_down() {
         let config = Config::default();
         let paused_spill = reading(Stress::Elevated, 6500.0, Swapping::default());
-        let spilling = reading(Stress::Elevated, 300.0, Swapping { in_mb_per_second: 0.0, out_mb_per_second: 40.0 });
+        let spilling = reading(Stress::Calm, 300.0, Swapping { in_mb_per_second: 0.0, out_mb_per_second: 40.0 });
         let calm_elevated = reading(Stress::Elevated, 250.0, Swapping::default());
         let calm_normal = reading(Stress::Calm, 250.0, Swapping::default());
         assert_eq!(memory_reading(&paused_spill, &config), Memory::Churning);
@@ -537,10 +539,22 @@ mod tests {
     #[test]
     fn a_shortage_is_critical_pressure_or_thrashing_and_tight_memory_alone_is_not() {
         let spilling = Swapping { in_mb_per_second: 30.0, out_mb_per_second: 240.0 };
+        let not_spilling = Swapping::default();
         let config = Config::default();
         assert!(is_short(&reading(Stress::Critical, 0.0, Swapping::default()), &config));
         assert!(is_short(&reading(Stress::Elevated, 930.0, spilling), &config));
-        assert!(!is_short(&reading(Stress::Elevated, 124.0, spilling), &config));
+        assert!(!is_short(&reading(Stress::Elevated, 124.0, not_spilling), &config));
+        assert!(!is_short(&reading(Stress::Calm, 124.0, spilling), &config));
+    }
+
+    #[test]
+    fn elevated_pressure_with_swap_out_is_short_before_repacking_reaches_the_thrashing_threshold() {
+        let spill = reading(
+            Stress::Elevated,
+            124.0,
+            Swapping { out_mb_per_second: 10.0, ..Swapping::default() },
+        );
+        assert!(is_short(&spill, &Config::default()));
     }
 
     #[test]
