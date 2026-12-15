@@ -30,13 +30,18 @@ use watchdog::Watchdog;
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        [] => run(false),
+        [] if started_by_launchd() => run(false),
+        [] => {
+            println!("{}", cli::HELP);
+            ExitCode::SUCCESS
+        }
+        ["run"] => run(false),
         ["--dry-run"] => run(true),
         ["--version" | "-V"] => {
             println!("pressure-guard {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        ["--help" | "-h"] => {
+        ["--help" | "-h" | "help"] => {
             println!("{}", cli::HELP);
             ExitCode::SUCCESS
         }
@@ -56,11 +61,15 @@ fn main() -> ExitCode {
             }
         },
         ["watchdog"] => watchdog::run(),
-        _ => {
-            eprintln!("{}", cli::HELP);
+        unknown => {
+            eprintln!("{}", cli::unknown_command(unknown));
             ExitCode::FAILURE
         }
     }
+}
+
+fn started_by_launchd() -> bool {
+    unsafe { libc::getppid() == 1 }
 }
 
 fn run(dry_run: bool) -> ExitCode {

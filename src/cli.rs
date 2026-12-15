@@ -6,9 +6,9 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 pub const HELP: &str = "\
-usage: pressure-guard [command]
+usage: pressure-guard <command>
 
-  (no command)   run the guard; launchd starts it this way
+  run            run the guard; launchd runs it with no command, a shell gets this help
   --dry-run      run the guard, logging what it would do without doing it
   status         whether the daemon runs, its latest reading, and what it slows or holds now
   agents         the processes counted as agent work right now, heaviest first
@@ -18,9 +18,50 @@ usage: pressure-guard [command]
       --event E    only these events, comma-separated, such as sample or turns_started,turns_ended
       --file F     read F instead of the installed guard's log
   --version, -V  print the version
-  --help, -h     print this help
+  --help, help   print this help
 
 Fields and recipes for the JSON log: docs/agents/logs.md";
+
+const COMMANDS: [&str; 8] = ["run", "--dry-run", "status", "agents", "log", "--version", "--help", "help"];
+const LOG_FLAGS: [&str; 4] = ["--since", "--until", "--event", "--file"];
+
+pub fn unknown_command(arguments: &[&str]) -> String {
+    let first = arguments.first().copied().unwrap_or_default();
+    if COMMANDS.contains(&first) {
+        return format!("pressure-guard {first} takes no arguments here, so {:?} is not understood.\n{SEE_HELP}", arguments[1..].join(" "));
+    }
+    let rest: String = arguments[1..].iter().map(|word| format!(" {word}")).collect();
+    let candidates: Vec<(&str, String)> = COMMANDS.iter().map(|command| (*command, format!("{command}{rest}"))).collect();
+    unknown(first, first, &candidates)
+}
+
+const SEE_HELP: &str = "Run `pressure-guard --help` for every command and flag.";
+
+fn unknown(shown: &str, word: &str, candidates: &[(&str, String)]) -> String {
+    let bare = |text: &str| text.trim_start_matches('-').to_lowercase();
+    let closest = candidates
+        .iter()
+        .map(|(name, suggestion)| (distance(&bare(word), &bare(name)), suggestion))
+        .min_by_key(|(distance, _)| *distance)
+        .filter(|(distance, _)| *distance <= 2);
+    let suggestion = closest.map_or_else(String::new, |(_, candidate)| format!(" Did you mean `pressure-guard {candidate}`?"));
+    format!("pressure-guard: `{shown}` is not a command or flag.{suggestion}\n{SEE_HELP}")
+}
+
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, a) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, b) in b.iter().enumerate() {
+            let substituted = diagonal + usize::from(a != *b);
+            diagonal = row[j + 1];
+            row[j + 1] = substituted.min(row[j] + 1).min(diagonal + 1);
+        }
+    }
+    row[b.len()]
+}
 
 #[derive(Debug, Default, PartialEq)]
 pub struct LogQuery {
@@ -41,7 +82,10 @@ impl LogQuery {
                 "--until" => query.until = Some(bound(value()?, now)?),
                 "--event" => query.events.extend(value()?.split(',').map(String::from)),
                 "--file" => query.file = Some(PathBuf::from(value()?)),
-                other => return Err(format!("log takes --since, --until, --event and --file, not {other}")),
+                other => {
+                    let candidates: Vec<(&str, String)> = LOG_FLAGS.iter().map(|flag| (*flag, format!("log {flag}"))).collect();
+                    return Err(unknown(&format!("log {other}"), other, &candidates));
+                }
             }
         }
         Ok(query)
@@ -267,6 +311,22 @@ mod tests {
         let since = query(&["--since", "90m"]).since.unwrap();
         let expected = (now() - SignedDuration::from_mins(90)).to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%dT%H:%M").to_string();
         assert!(since.starts_with(&expected), "{since} vs {expected}");
+    }
+
+    #[test]
+    fn a_typo_suggests_the_closest_command_and_keeps_the_rest_of_the_line() {
+        let message = unknown_command(&["stauts"]);
+        assert!(message.contains("Did you mean `pressure-guard status`?"), "{message}");
+        assert!(unknown_command(&["version"]).contains("`pressure-guard --version`"));
+        assert!(unknown_command(&["lgo", "--since", "1h"]).contains("`pressure-guard log --since 1h`"));
+        assert!(!unknown_command(&["frobnicate"]).contains("Did you mean"));
+        assert!(unknown_command(&["status", "--json"]).contains("takes no arguments"));
+    }
+
+    #[test]
+    fn a_mistyped_log_flag_suggests_the_real_one() {
+        let error = LogQuery::parse(&["--sinse", "1h"], now()).unwrap_err();
+        assert!(error.contains("Did you mean `pressure-guard log --since`?"), "{error}");
     }
 
     #[test]

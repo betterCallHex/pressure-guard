@@ -12,7 +12,16 @@ fn help_lists_every_command_and_exits_cleanly() {
     for command in ["status", "agents", "log", "--since", "--event", "--file", "--version"] {
         assert!(help.contains(command), "{command} missing from {help}");
     }
-    assert!(!pressure_guard(&["bogus"]).status.success());
+    let typo = pressure_guard(&["stauts"]);
+    assert!(!typo.status.success());
+    assert!(String::from_utf8(typo.stderr).unwrap().contains("Did you mean `pressure-guard status`?"));
+}
+
+#[test]
+fn a_bare_run_from_a_shell_prints_the_help_instead_of_starting_a_second_guard() {
+    let output = pressure_guard(&[]);
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout).unwrap().starts_with("usage: pressure-guard <command>"));
 }
 
 #[test]
