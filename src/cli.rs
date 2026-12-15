@@ -17,13 +17,17 @@ usage: pressure-guard <command>
       --until T    before T, in the same forms
       --event E    only these events, comma-separated, such as sample or turns_started,turns_ended
       --file F     read F instead of the installed guard's log
+      --brief      one short line per entry: a sample's signals, another event's message
+      --follow     keep printing new lines as the guard writes them, across rollovers
+  summary        a window's review in seven lines: memory, turns, heat, user wait, the guard's own cost
+                 takes --since, --until and --file as log does; the whole log without them
   --version, -V  print the version
   --help, help   print this help
 
 Fields and recipes for the JSON log: docs/agents/logs.md";
 
-const COMMANDS: [&str; 8] = ["run", "--dry-run", "status", "agents", "log", "--version", "--help", "help"];
-const LOG_FLAGS: [&str; 4] = ["--since", "--until", "--event", "--file"];
+const COMMANDS: [&str; 9] = ["run", "--dry-run", "status", "agents", "log", "summary", "--version", "--help", "help"];
+const LOG_FLAGS: [&str; 6] = ["--since", "--until", "--event", "--file", "--brief", "--follow"];
 
 pub fn unknown_command(arguments: &[&str]) -> String {
     let first = arguments.first().copied().unwrap_or_default();
@@ -69,9 +73,19 @@ pub struct LogQuery {
     until: Option<String>,
     events: Vec<String>,
     file: Option<PathBuf>,
+    brief: bool,
+    follow: bool,
 }
 
 impl LogQuery {
+    pub fn parse_summary(arguments: &[&str], now: Timestamp) -> Result<LogQuery, String> {
+        let query = LogQuery::parse(arguments, now)?;
+        if query.brief || query.follow || !query.events.is_empty() {
+            return Err(format!("summary takes --since, --until and --file only.\n{SEE_HELP}"));
+        }
+        Ok(query)
+    }
+
     pub fn parse(arguments: &[&str], now: Timestamp) -> Result<LogQuery, String> {
         let mut query = LogQuery::default();
         let mut arguments = arguments.iter();
@@ -82,6 +96,8 @@ impl LogQuery {
                 "--until" => query.until = Some(bound(value()?, now)?),
                 "--event" => query.events.extend(value()?.split(',').map(String::from)),
                 "--file" => query.file = Some(PathBuf::from(value()?)),
+                "--brief" => query.brief = true,
+                "--follow" => query.follow = true,
                 other => {
                     let candidates: Vec<(&str, String)> = LOG_FLAGS.iter().map(|flag| (*flag, format!("log {flag}"))).collect();
                     return Err(unknown(&format!("log {other}"), other, &candidates));
@@ -89,6 +105,11 @@ impl LogQuery {
             }
         }
         Ok(query)
+    }
+
+    fn journal(&self) -> Result<PathBuf, String> {
+        let journal = self.file.clone().or_else(journal::installed_journal).ok_or(NO_JOURNAL)?;
+        if journal.exists() { Ok(journal) } else { Err(format!("{} does not exist", journal.display())) }
     }
 
     fn keeps(&self, line: &str) -> bool {
@@ -128,17 +149,27 @@ fn relative(text: &str) -> Option<SignedDuration> {
 }
 
 pub fn log(query: &LogQuery) -> Result<(), String> {
-    let journal = query.file.clone().or_else(journal::installed_journal).ok_or(NO_JOURNAL)?;
-    if !journal.exists() {
-        return Err(format!("{} does not exist", journal.display()));
-    }
+    use std::io::Write;
+    let journal = query.journal()?;
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    for line in journal::lines(&journal).filter(|line| query.keeps(line)) {
-        if std::io::Write::write_all(&mut out, format!("{line}\n").as_bytes()).is_err() {
-            break;
+    let emit = |line: &str| {
+        if !query.keeps(line) {
+            return true;
         }
+        let shown = if query.brief { crate::review::brief(line) } else { Some(line.to_string()) };
+        let written = shown.is_none_or(|shown| writeln!(out, "{shown}").is_ok());
+        written && (!query.follow || out.flush().is_ok())
+    };
+    journal::stream(&journal, query.follow, emit).map_err(|error| format!("{}: {error}", journal.display()))
+}
+
+pub fn summary(query: &LogQuery) -> Result<String, String> {
+    let journal = query.journal()?;
+    let mut summary = crate::review::Summary::default();
+    for line in journal::lines(&journal).filter(|line| query.keeps(line)) {
+        summary.add(&line);
     }
-    Ok(())
+    Ok(summary.report())
 }
 
 const NO_JOURNAL: &str =

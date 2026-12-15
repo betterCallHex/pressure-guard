@@ -6,6 +6,7 @@ mod events;
 mod housekeeping;
 mod journal;
 mod policy;
+mod review;
 mod system;
 mod turns;
 mod user_wait;
@@ -60,6 +61,18 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        ["summary", query @ ..] => {
+            match cli::LogQuery::parse_summary(query, jiff::Timestamp::now()).and_then(|query| cli::summary(&query)) {
+                Ok(report) => {
+                    println!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         ["watchdog"] => watchdog::run(),
         unknown => {
             eprintln!("{}", cli::unknown_command(unknown));

@@ -18,6 +18,31 @@ fn help_lists_every_command_and_exits_cleanly() {
 }
 
 #[test]
+fn follow_prints_lines_written_after_it_started_even_across_a_rollover() {
+    use std::io::{BufRead, Write};
+    let directory = std::env::temp_dir().join(format!("pressure-guard-follow-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let journal = directory.join("pressure-guard.jsonl");
+    let entry = |minute: u32| format!("{{\"time\":\"2026-12-15T14:{minute:02}:00.000+01:00\",\"event\":\"woken\",\"message\":\"woken {minute}\"}}\n");
+    std::fs::write(&journal, entry(0)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pressure-guard"))
+        .args(["log", "--follow", "--brief", "--file", journal.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(out.next().unwrap().unwrap(), "14:00:00 woken: woken 0");
+    std::fs::OpenOptions::new().append(true).open(&journal).unwrap().write_all(entry(1).as_bytes()).unwrap();
+    assert_eq!(out.next().unwrap().unwrap(), "14:01:00 woken: woken 1");
+    std::fs::rename(&journal, directory.join("pressure-guard.jsonl.1")).unwrap();
+    std::fs::write(&journal, entry(2)).unwrap();
+    assert_eq!(out.next().unwrap().unwrap(), "14:02:00 woken: woken 2");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
 fn a_bare_run_from_a_shell_prints_the_help_instead_of_starting_a_second_guard() {
     let output = pressure_guard(&[]);
     assert!(output.status.success());

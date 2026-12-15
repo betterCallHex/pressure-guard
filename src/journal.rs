@@ -55,6 +55,42 @@ pub fn lines(journal: &Path) -> impl Iterator<Item = String> {
         .flat_map(|file| std::io::BufRead::lines(std::io::BufReader::new(file)).map_while(Result::ok))
 }
 
+pub fn stream(journal: &Path, follow: bool, mut emit: impl FnMut(&str) -> bool) -> std::io::Result<()> {
+    use std::io::BufRead;
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(older) = std::fs::File::open(journal.with_extension("jsonl.1")) {
+        for line in std::io::BufReader::new(older).lines().map_while(Result::ok) {
+            if !emit(&line) {
+                return Ok(());
+            }
+        }
+    }
+    let mut file = std::io::BufReader::new(std::fs::File::open(journal)?);
+    let mut inode = file.get_ref().metadata()?.ino();
+    let mut line = String::new();
+    loop {
+        if file.read_line(&mut line)? > 0 {
+            if line.ends_with('\n') {
+                if !emit(line.trim_end()) {
+                    return Ok(());
+                }
+                line.clear();
+            }
+            continue;
+        }
+        if !follow {
+            return Ok(());
+        }
+        match std::fs::metadata(journal) {
+            Ok(current) if current.ino() != inode => {
+                file = std::io::BufReader::new(std::fs::File::open(journal)?);
+                inode = current.ino();
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(500)),
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub struct Head<'a> {
     pub time: &'a str,

@@ -34,7 +34,7 @@ A calm minute restores full speed. Find agent work from the live system (agent p
 
 ## Verifying
 
-`cargo test`, then watch the real Mac. `pressure-guard` with no command lists every command and flag: `pressure-guard status` (whether the daemon runs, its version, latest reading and log paths), `pressure-guard agents` (what counts as agent work, in which mode), and `pressure-guard log --since 1h --event sample` over the JSON log (fields and queries in `docs/agents/logs.md`), `vm.vm_page_background_count`, load average. A new decision or reading goes into the JSON log with its inputs, so the next agent can diagnose it from the log alone. Tests started from an agent session inherit its nice level; write process tests relative to the test's own nice.
+`cargo test`, then watch the real Mac. `pressure-guard` with no command lists every command and flag: `pressure-guard status` (whether the daemon runs, its version, latest reading and log paths), `pressure-guard agents` (what counts as agent work, in which mode), `pressure-guard summary --since 1d` (a window's review), and `pressure-guard log --since 1h --brief` over the JSON log (`--follow` to watch live) (fields and queries in `docs/agents/logs.md`), `vm.vm_page_background_count`, load average. A new decision or reading goes into the JSON log with its inputs, so the next agent can diagnose it from the log alone. Tests started from an agent session inherit its nice level; write process tests relative to the test's own nice.
 
 Never put load on the Mac to measure a change: the user works on it while you do. Prove a change with tests, with a few small processes the way the hold-and-resume tests do, and by replaying the real log under the old and the new rule.
 
