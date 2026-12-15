@@ -31,6 +31,10 @@ fn main() -> ExitCode {
     match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => run(false),
         ["--dry-run"] => run(true),
+        ["--version" | "-V"] => {
+            println!("pressure-guard {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         ["status"] => {
             println!("{}", enforcer::status_report());
             if let Some(waiting) = turns::status_report(&Config::load().unwrap_or_default()) {
@@ -40,7 +44,7 @@ fn main() -> ExitCode {
         }
         ["watchdog"] => watchdog::run(),
         _ => {
-            eprintln!("usage: pressure-guard [--dry-run | status]");
+            eprintln!("usage: pressure-guard [--dry-run | --version | status]");
             ExitCode::FAILURE
         }
     }
