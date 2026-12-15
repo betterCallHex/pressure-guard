@@ -1,4 +1,5 @@
 mod agent;
+mod cli;
 mod config;
 mod enforcer;
 mod events;
@@ -35,16 +36,28 @@ fn main() -> ExitCode {
             println!("pressure-guard {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        ["status"] => {
-            println!("{}", enforcer::status_report());
-            if let Some(waiting) = turns::status_report(&Config::load().unwrap_or_default()) {
-                println!("{waiting}");
-            }
+        ["--help" | "-h"] => {
+            println!("{}", cli::HELP);
             ExitCode::SUCCESS
         }
+        ["status"] => {
+            println!("{}", cli::status(&Config::load().unwrap_or_default()));
+            ExitCode::SUCCESS
+        }
+        ["agents"] => {
+            println!("{}", cli::agents(&Config::load().unwrap_or_default()));
+            ExitCode::SUCCESS
+        }
+        ["log", query @ ..] => match cli::LogQuery::parse(query, jiff::Timestamp::now()).and_then(|query| cli::log(&query)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        },
         ["watchdog"] => watchdog::run(),
         _ => {
-            eprintln!("usage: pressure-guard [--dry-run | --version | status]");
+            eprintln!("{}", cli::HELP);
             ExitCode::FAILURE
         }
     }

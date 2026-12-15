@@ -5,7 +5,7 @@ pressure-guard writes two logs side by side:
 - `pressure-guard.log`: one sentence per change, written for the user.
 - `pressure-guard.jsonl`: the same events as JSON, plus a `sample` on every scan. Written for agents: query it, don't read it top to bottom.
 
-Under Homebrew both live in `/opt/homebrew/var/log/`. From `./install.sh` they live in `~/Library/Logs/`. The JSON log sits beside whatever file launchd sends stdout to. When stdout is a terminal (a `--dry-run` by hand) there is no JSON log; redirect stdout to a file to get one. The JSON log rolls over to `pressure-guard.jsonl.1` at 64 MB, so query both files for a long window.
+Under Homebrew both live in `/opt/homebrew/var/log/`. From `./install.sh` they live in `~/Library/Logs/`. The JSON log sits beside whatever file launchd sends stdout to. When stdout is a terminal (a `--dry-run` by hand) there is no JSON log; redirect stdout to a file to get one. The JSON log rolls over to `pressure-guard.jsonl.1` at 64 MB. `pressure-guard log` finds the installed log, reads both files oldest first, and keeps the lines in a window (`--since`, `--until`: `10m`, `2h`, `1d` ago, or a local time such as `2026-12-15T14:05`) and of the events named (`--event sample,turns_started`); `--file` reads a copied or dry-run log instead. Pipe it into `jq` for the fields.
 
 Each line is one object with `time` (RFC 3339, local offset, milliseconds) and `event`. Every event that also reaches the readable log carries its sentence as `message`. `sample` has no `message`.
 
@@ -77,64 +77,64 @@ In a dry run, slowing a macOS service also says so in its `message` (`[dry run] 
 
 ## Recipes
 
-Set `J=/opt/homebrew/var/log/pressure-guard.jsonl` first.
-
 Did the user wait today, and when:
 
 ```sh
-jq -c 'select(.event=="sample" and (.user_wait.wake_up_lateness.over_100_ms > 0 or .user_wait.app_page_ins_per_second > 500))
-  | {time, away: .user_wait.seconds_since_input, lag: .user_wait.wake_up_lateness, page_ins: .user_wait.app_page_ins_per_second, apps: .user_wait.paging_apps, memory}' $J
+pressure-guard log --since 1d --event sample | jq -c 'select(.user_wait.wake_up_lateness.over_100_ms > 0 or .user_wait.app_page_ins_per_second > 500)
+  | {time, away: .user_wait.seconds_since_input, lag: .user_wait.wake_up_lateness, page_ins: .user_wait.app_page_ins_per_second, apps: .user_wait.paging_apps, memory}'
 ```
 
 Which jobs waited longest for a turn, and how big they grew:
 
 ```sh
-jq -c 'select(.event=="turns_ended") | {time, after_seconds, jobs: [.jobs[] | select(.held_seconds > 0)][:5]}' $J
+pressure-guard log --event turns_ended | jq -c '{time, after_seconds, jobs: [.jobs[] | select(.held_seconds > 0)][:5]}'
 ```
 
 What the guard was doing around a moment the user reports a freeze (here 14:07):
 
 ```sh
-jq -c 'select(.time >= "2026-11-26T14:05" and .time < "2026-11-26T14:10")' $J
+pressure-guard log --since 2026-11-26T14:05 --until 2026-11-26T14:10
 ```
 
 Is `thrashing_megabytes_per_second` set right? Bucket user page-ins by repack rate; the threshold belongs where page-ins start to climb:
 
 ```sh
-jq -r 'select(.event=="sample") | [(.memory.repacked_mb_per_second/200|floor*200), .user_wait.app_page_ins_per_second] | @tsv' $J \
+pressure-guard log --event sample | jq -r '[(.memory.repacked_mb_per_second/200|floor*200), .user_wait.app_page_ins_per_second] | @tsv' \
   | sort -n | awk '{s[$1]+=$2; n[$1]++} END {for (k in s) print k" MB/s", n[k]" scans", s[k]/n[k]" page-ins/s"}' | sort -n
 ```
 
 Does taking turns help the user, not just the repack rate? Compare user wait in the minute before `turns_started` with the minutes after.
 
 ```sh
-jq -c 'select(.event=="turns_started" or .event=="turns_ended" or (.event=="sample" and .agent_work.waiting_their_turn != []))
-  | {time, event, waiting: (.agent_work.waiting_their_turn // .waiting), lag: .user_wait.wake_up_lateness.max_ms, page_ins: .user_wait.app_page_ins_per_second}' $J
+pressure-guard log --event turns_started,turns_ended,sample | jq -c 'select(.event != "sample" or .agent_work.waiting_their_turn != [])
+  | {time, event, waiting: (.agent_work.waiting_their_turn // .waiting), lag: .user_wait.wake_up_lateness.max_ms, page_ins: .user_wait.app_page_ins_per_second}'
 ```
 
 Is pressure-guard itself light? `scan_ms` over the day:
 
 ```sh
-jq -s '[.[] | select(.event=="sample") | .scan_ms] | {scans: length, max: max, mean: (add/length)}' $J
+pressure-guard log --since 1d --event sample | jq -s 'map(.scan_ms) | {scans: length, max: max, mean: (add/length)}'
 ```
 
 When a scan is slow, compare its wall time with the stage timings:
 
 ```sh
-jq -c 'select(.event=="sample" and .scan_ms>100) | {time, scan_ms, scan_stages_ms, probe_stages_ms, agent_work}' $J
+pressure-guard log --event sample | jq -c 'select(.scan_ms>100) | {time, scan_ms, scan_stages_ms, probe_stages_ms, agent_work}'
 ```
 
 Are app page-ins paired with swap-ins or wake-up lateness? Page-ins can also be file reads:
 
 ```sh
-jq -c 'select(.event=="sample" and .user_wait.app_page_ins_per_second>500) | {time, app_page_ins_per_second: .user_wait.app_page_ins_per_second, swap_in_mb_per_second: .memory.swapped.in_mb_per_second, wake_up_lateness: .user_wait.wake_up_lateness}' $J
+pressure-guard log --event sample | jq -c 'select(.user_wait.app_page_ins_per_second>500) | {time, app_page_ins_per_second: .user_wait.app_page_ins_per_second, swap_in_mb_per_second: .memory.swapped.in_mb_per_second, wake_up_lateness: .user_wait.wake_up_lateness}'
 ```
 
 Which projects hold memory when it runs out:
 
 ```sh
-jq -c 'select(.event=="memory_user") | {time, directory, gb: (.bytes/1073741824*10|round/10), programs}' $J
+pressure-guard log --event memory_user | jq -c '{time, directory, gb: (.bytes/1073741824*10|round/10), programs}'
 ```
+
+Which processes count as agent work now, and in which mode: `pressure-guard agents`. Whether the daemon runs, which version, and its latest reading: `pressure-guard status`.
 
 ## Using the logs to improve pressure-guard
 

@@ -36,6 +36,37 @@ pub fn journal_path() -> Option<&'static Path> {
     PATH.get_or_init(|| beside(&regular_file_path(libc::STDOUT_FILENO)?)).as_deref()
 }
 
+pub fn installed_journal() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from("/opt/homebrew/var/log/pressure-guard.jsonl"),
+        crate::config::home().join("Library/Logs/pressure-guard.jsonl"),
+    ];
+    candidates
+        .into_iter()
+        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.modified().ok()?, path)))
+        .max()
+        .map(|(_, path)| path)
+}
+
+pub fn lines(journal: &Path) -> impl Iterator<Item = String> {
+    [journal.with_extension("jsonl.1"), journal.to_path_buf()]
+        .into_iter()
+        .filter_map(|path| std::fs::File::open(path).ok())
+        .flat_map(|file| std::io::BufRead::lines(std::io::BufReader::new(file)).map_while(Result::ok))
+}
+
+#[derive(serde::Deserialize)]
+pub struct Head<'a> {
+    pub time: &'a str,
+    pub event: &'a str,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+pub fn head(line: &str) -> Option<Head<'_>> {
+    serde_json::from_str(line).ok()
+}
+
 fn regular_file_path(fd: RawFd) -> Option<PathBuf> {
     let mut status: libc::stat = unsafe { std::mem::zeroed() };
     let regular = unsafe { libc::fstat(fd, &mut status) } == 0 && status.st_mode & libc::S_IFMT == libc::S_IFREG;
