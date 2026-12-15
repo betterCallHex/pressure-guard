@@ -642,7 +642,7 @@ fn executable_name(pid: u32, path: &Path) -> String {
     path.file_name().map_or_else(|| format!("pid {pid}"), |name| name.to_string_lossy().into_owned())
 }
 
-fn process_path(pid: u32) -> PathBuf {
+pub fn process_path(pid: u32) -> PathBuf {
     let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let length = unsafe { libc::proc_pidpath(pid as libc::c_int, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
     buffer.truncate(usize::try_from(length).unwrap_or(0));

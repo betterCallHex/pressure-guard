@@ -204,7 +204,7 @@ fn latest(lines: impl Iterator<Item = String>) -> Latest {
     found
 }
 
-fn describe_daemon(latest: &Latest, running: impl Fn(u32) -> bool, now: Timestamp) -> String {
+fn describe_daemon(latest: &Latest, running_from: impl Fn(u32) -> Option<String>, now: Timestamp) -> String {
     let field = |event: &Value, name: &str| event[name].as_str().map(String::from).unwrap_or_default();
     match (&latest.started, &latest.stopped) {
         (None, _) => "No start of the daemon in its log: it is not running, or its start rolled out of the log.".to_string(),
@@ -218,12 +218,12 @@ fn describe_daemon(latest: &Latest, running: impl Fn(u32) -> bool, now: Timestam
             let pid = started["pid"].as_u64().unwrap_or_default() as u32;
             let version = field(started, "version");
             let since = local_time(&field(started, "time"));
-            if !running(pid) {
+            let Some(binary) = running_from(pid) else {
                 return format!(
                     "pressure-guard {version} started at {since} as pid {pid} and is gone with no clean stop: it crashed or was killed."
                 );
-            }
-            let mut line = format!("pressure-guard {version} runs as pid {pid}, since {since}.");
+            };
+            let mut line = format!("pressure-guard {version} runs as pid {pid} from {binary}, since {since}.");
             let own = env!("CARGO_PKG_VERSION");
             if version != own {
                 line.push_str(&format!(" This binary is {own}: restart the daemon to run it."));
@@ -265,8 +265,12 @@ pub fn status(config: &Config) -> String {
     let mut report = Vec::new();
     match journal::installed_journal() {
         Some(journal) => {
-            let running = |pid: u32| system::is_alive(pid) && system::process_name(pid) == "pressure-guard";
-            report.push(describe_daemon(&latest(journal::lines(&journal)), running, Timestamp::now()));
+            let running_from = |pid: u32| {
+                let binary = system::process_path(pid);
+                let ours = system::is_alive(pid) && binary.file_name().is_some_and(|name| name == "pressure-guard");
+                ours.then(|| binary.display().to_string())
+            };
+            report.push(describe_daemon(&latest(journal::lines(&journal)), running_from, Timestamp::now()));
             report.push(format!("Logs: {} and {}", journal.with_extension("log").display(), journal.display()));
         }
         None => report.push(NO_JOURNAL.to_string()),
@@ -375,15 +379,19 @@ mod tests {
 
     #[test]
     fn a_running_daemon_reports_its_version_pid_start_and_latest_reading() {
-        let report = describe_daemon(&latest(lines(&[STARTED, SAMPLE])), |pid| pid == 1138, now());
-        assert!(report.starts_with("pressure-guard 0.0.1 runs as pid 1138, since 2026-12-15 09:14:02."), "{report}");
+        let binary = |pid| (pid == 1138).then(|| "/opt/homebrew/Cellar/pressure-guard/0.0.1/bin/pressure-guard".to_string());
+        let report = describe_daemon(&latest(lines(&[STARTED, SAMPLE])), binary, now());
+        assert!(
+            report.starts_with("pressure-guard 0.0.1 runs as pid 1138 from /opt/homebrew/Cellar/pressure-guard/0.0.1/bin/pressure-guard, since 2026-12-15 09:14:02."),
+            "{report}"
+        );
         assert!(report.contains("restart the daemon"), "{report}");
         assert!(report.contains("memory 64% free (normal)") && report.contains("2 waiting their turn"), "{report}");
     }
 
     #[test]
     fn a_start_with_no_stop_and_no_process_reads_as_a_crash() {
-        let report = describe_daemon(&latest(lines(&[STARTED])), |_| false, now());
+        let report = describe_daemon(&latest(lines(&[STARTED])), |_| None, now());
         assert!(report.contains("crashed or was killed"), "{report}");
     }
 
@@ -391,7 +399,7 @@ mod tests {
     fn a_clean_stop_after_the_latest_start_reads_as_stopped_and_dry_runs_are_ignored() {
         let stopped = r#"{"time":"2026-12-15T10:00:00.000+01:00","event":"stopped","cause":"SIGTERM"}"#;
         let dry = r#"{"time":"2026-12-15T11:00:00.000+01:00","event":"started","dry_run":true,"version":"9","pid":5}"#;
-        let report = describe_daemon(&latest(lines(&[STARTED, stopped, dry])), |_| true, now());
+        let report = describe_daemon(&latest(lines(&[STARTED, stopped, dry])), |_| Some("/bin/x".to_string()), now());
         assert_eq!(report, "pressure-guard 0.0.1 stopped at 2026-12-15 10:00:00 (SIGTERM).");
     }
 }

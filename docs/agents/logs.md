@@ -9,7 +9,7 @@ Under Homebrew both live in `/opt/homebrew/var/log/`. From `./install.sh` they l
 
 Each line is one object with `time` (RFC 3339, local offset, milliseconds) and `event`. Every event that also reaches the readable log carries its sentence as `message`. `sample` has no `message`.
 
-Every line from a dry run (`--dry-run`) carries `"dry_run": true`: nothing it describes was done to any process, even where the `message` reads as if it was. A dry run beside the installed guard reads the system the installed guard shapes, so processes it finds in background mode or held were put there by the installed guard, not by the dry run.
+Every line from a dry run (`--dry-run`) carries `"dry_run": true`: nothing it describes was done to any process, even where the `message` reads as if it was. A dry run beside the installed guard reads the system the installed guard shapes, so processes it finds in background mode or held were put there by the installed guard, not by the dry run. To try a build or a config without touching the user's, give it a scratch home and a log file: `mkdir -p $S/home/.config/pressure-guard && cp my.toml $S/home/.config/pressure-guard/config.toml && HOME=$S/home ./target/release/pressure-guard --dry-run > $S/dry.log &`, then read it with `pressure-guard summary --file $S/dry.jsonl` or `log --file $S/dry.jsonl --brief`, and stop it with `kill %1`.
 
 ## `sample`: what the Mac looked like at each scan
 

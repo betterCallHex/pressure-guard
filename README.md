@@ -80,7 +80,7 @@ See whether it runs, what it last measured, and what is slowed right now, and wh
 
 ```console
 $ pressure-guard status
-pressure-guard 0.9.0 runs as pid 9352, since 2026-12-15 12:57:47.
+pressure-guard 0.9.0 runs as pid 9352 from /opt/homebrew/Cellar/pressure-guard/0.9.0/bin/pressure-guard, since 2026-12-15 12:57:47.
 Latest scan 27s ago: memory 78% free (normal), 0 MB swap, thermal normal, 57 GB disk free; 32 agent processes, 0 in the background, 0 waiting their turn.
 Logs: /opt/homebrew/var/log/pressure-guard.log and /opt/homebrew/var/log/pressure-guard.jsonl
 Config: /Users/apple/.config/pressure-guard/config.toml, absent: defaults in force
