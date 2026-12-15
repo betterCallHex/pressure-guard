@@ -1,5 +1,6 @@
 #!/bin/zsh
 set -euo pipefail
+export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
 
 notes=${1:?usage: scripts/release.sh NOTES_FILE}
 [[ -s $notes ]] || { echo "release notes $notes are empty or missing" >&2; exit 1; }

@@ -24,6 +24,7 @@ usage: pressure-guard <command>
   --version, -V  print the version
   --help, help   print this help
 
+Installed under two names: pgd is the short one.
 Fields and recipes for the JSON log: docs/agents/logs.md";
 
 const COMMANDS: [&str; 9] = ["run", "--dry-run", "status", "agents", "log", "summary", "--version", "--help", "help"];

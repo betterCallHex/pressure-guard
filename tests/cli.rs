@@ -43,6 +43,20 @@ fn follow_prints_lines_written_after_it_started_even_across_a_rollover() {
 }
 
 #[test]
+fn called_by_its_short_name_it_speaks_that_name() {
+    let directory = std::env::temp_dir().join(format!("pressure-guard-pgd-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let pgd = directory.join("pgd");
+    let _ = std::fs::remove_file(&pgd);
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_pressure-guard"), &pgd).unwrap();
+    let typo = Command::new(&pgd).arg("stauts").output().unwrap();
+    let help = Command::new(&pgd).output().unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert!(String::from_utf8(typo.stderr).unwrap().contains("Did you mean `pgd status`?"));
+    assert!(String::from_utf8(help.stdout).unwrap().starts_with("usage: pgd <command>"));
+}
+
+#[test]
 fn a_bare_run_from_a_shell_prints_the_help_instead_of_starting_a_second_guard() {
     let output = pressure_guard(&[]);
     assert!(output.status.success());

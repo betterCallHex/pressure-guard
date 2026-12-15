@@ -6,6 +6,7 @@ plist=~/Library/LaunchAgents/$label.plist
 binary=~/.cargo/bin/pressure-guard
 
 cargo install --path "${0:A:h}" --locked --quiet
+ln -sf pressure-guard ~/.cargo/bin/pgd
 
 mkdir -p ~/Library/LaunchAgents ~/Library/Logs
 cat > $plist <<EOF

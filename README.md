@@ -89,7 +89,7 @@ Config: /Users/apple/.config/pressure-guard/config.toml, absent: defaults in for
 2 memory-heavy agent jobs wait for a turn while memory is short: tsc (51377), node (51402)
 ```
 
-`pressure-guard agents` lists the processes it counts as agent work, heaviest first, with each one's nice level, mode (full speed, background or held) and how it was found. `pressure-guard` with no command lists every command and flag (launchd's start is the one bare run that starts the guard), and a mistyped one suggests the closest.
+`pressure-guard agents` lists the processes it counts as agent work, heaviest first, with each one's nice level, mode (full speed, background or held) and how it was found. Every command also answers to the short name `pgd` (`pgd status`). `pressure-guard` with no command lists every command and flag (launchd's start is the one bare run that starts the guard), and a mistyped one suggests the closest.
 
 Each slow-down in the log carries the same reason: the CPU %, plus either how long the service ran hot or which pressure (memory, thermal) triggered it. Each release says how long the service was slowed.
 
