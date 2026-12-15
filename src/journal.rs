@@ -36,6 +36,73 @@ pub fn journal_path() -> Option<&'static Path> {
     PATH.get_or_init(|| beside(&regular_file_path(libc::STDOUT_FILENO)?)).as_deref()
 }
 
+pub fn installed_journal() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from("/opt/homebrew/var/log/pressure-guard.jsonl"),
+        crate::config::home().join("Library/Logs/pressure-guard.jsonl"),
+    ];
+    candidates
+        .into_iter()
+        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.modified().ok()?, path)))
+        .max()
+        .map(|(_, path)| path)
+}
+
+pub fn lines(journal: &Path) -> impl Iterator<Item = String> {
+    [journal.with_extension("jsonl.1"), journal.to_path_buf()]
+        .into_iter()
+        .filter_map(|path| std::fs::File::open(path).ok())
+        .flat_map(|file| std::io::BufRead::lines(std::io::BufReader::new(file)).map_while(Result::ok))
+}
+
+pub fn stream(journal: &Path, follow: bool, mut emit: impl FnMut(&str) -> bool) -> std::io::Result<()> {
+    use std::io::BufRead;
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(older) = std::fs::File::open(journal.with_extension("jsonl.1")) {
+        for line in std::io::BufReader::new(older).lines().map_while(Result::ok) {
+            if !emit(&line) {
+                return Ok(());
+            }
+        }
+    }
+    let mut file = std::io::BufReader::new(std::fs::File::open(journal)?);
+    let mut inode = file.get_ref().metadata()?.ino();
+    let mut line = String::new();
+    loop {
+        if file.read_line(&mut line)? > 0 {
+            if line.ends_with('\n') {
+                if !emit(line.trim_end()) {
+                    return Ok(());
+                }
+                line.clear();
+            }
+            continue;
+        }
+        if !follow {
+            return Ok(());
+        }
+        match std::fs::metadata(journal) {
+            Ok(current) if current.ino() != inode => {
+                file = std::io::BufReader::new(std::fs::File::open(journal)?);
+                inode = current.ino();
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(500)),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct Head<'a> {
+    pub time: &'a str,
+    pub event: &'a str,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+pub fn head(line: &str) -> Option<Head<'_>> {
+    serde_json::from_str(line).ok()
+}
+
 fn regular_file_path(fd: RawFd) -> Option<PathBuf> {
     let mut status: libc::stat = unsafe { std::mem::zeroed() };
     let regular = unsafe { libc::fstat(fd, &mut status) } == 0 && status.st_mode & libc::S_IFMT == libc::S_IFREG;

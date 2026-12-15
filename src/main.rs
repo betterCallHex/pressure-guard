@@ -1,10 +1,12 @@
 mod agent;
+mod cli;
 mod config;
 mod enforcer;
 mod events;
 mod housekeeping;
 mod journal;
 mod policy;
+mod review;
 mod system;
 mod turns;
 mod user_wait;
@@ -29,21 +31,58 @@ use watchdog::Watchdog;
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        [] => run(false),
-        ["--dry-run"] => run(true),
-        ["status"] => {
-            println!("{}", enforcer::status_report());
-            if let Some(waiting) = turns::status_report(&Config::load().unwrap_or_default()) {
-                println!("{waiting}");
-            }
+        [] if started_by_launchd() => run(false),
+        [] => {
+            println!("{}", cli::HELP);
             ExitCode::SUCCESS
         }
+        ["run"] => run(false),
+        ["--dry-run"] => run(true),
+        ["--version" | "-V"] => {
+            println!("pressure-guard {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        ["--help" | "-h" | "help"] => {
+            println!("{}", cli::HELP);
+            ExitCode::SUCCESS
+        }
+        ["status"] => {
+            println!("{}", cli::status(&Config::load().unwrap_or_default()));
+            ExitCode::SUCCESS
+        }
+        ["agents"] => {
+            println!("{}", cli::agents(&Config::load().unwrap_or_default()));
+            ExitCode::SUCCESS
+        }
+        ["log", query @ ..] => match cli::LogQuery::parse(query, jiff::Timestamp::now()).and_then(|query| cli::log(&query)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        },
+        ["summary", query @ ..] => {
+            match cli::LogQuery::parse_summary(query, jiff::Timestamp::now()).and_then(|query| cli::summary(&query)) {
+                Ok(report) => {
+                    println!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         ["watchdog"] => watchdog::run(),
-        _ => {
-            eprintln!("usage: pressure-guard [--dry-run | status]");
+        unknown => {
+            eprintln!("{}", cli::unknown_command(unknown));
             ExitCode::FAILURE
         }
     }
+}
+
+fn started_by_launchd() -> bool {
+    unsafe { libc::getppid() == 1 }
 }
 
 fn run(dry_run: bool) -> ExitCode {

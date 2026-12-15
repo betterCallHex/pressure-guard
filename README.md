@@ -76,17 +76,23 @@ tail -f ~/Library/Logs/pressure-guard.log
 
 Watch what it would do without acting: `cargo run --release -- --dry-run`.
 
-See what is slowed right now, and why:
+See whether it runs, what it last measured, and what is slowed right now, and why:
 
 ```console
 $ pressure-guard status
+pressure-guard 0.9.0 runs as pid 9352 from /opt/homebrew/Cellar/pressure-guard/0.9.0/bin/pressure-guard, since 2026-12-15 12:57:47.
+Latest scan 27s ago: memory 78% free (normal), 0 MB swap, thermal normal, 57 GB disk free; 32 agent processes, 0 in the background, 0 waiting their turn.
+Logs: /opt/homebrew/var/log/pressure-guard.log and /opt/homebrew/var/log/pressure-guard.jsonl
+Config: /Users/apple/.config/pressure-guard/config.toml, absent: defaults in force
 1 background service slowed:
   mediaanalysisd (48183), slowed for 2m 4s, at 97% CPU, busy for 3m straight
 2 memory-heavy agent jobs wait for a turn while memory is short: tsc (51377), node (51402)
 ```
 
+`pressure-guard agents` lists the processes it counts as agent work, heaviest first, with each one's nice level, mode (full speed, background or held) and how it was found. `pressure-guard` with no command lists every command and flag (launchd's start is the one bare run that starts the guard), and a mistyped one suggests the closest.
+
 Each slow-down in the log carries the same reason: the CPU %, plus either how long the service ran hot or which pressure (memory, thermal) triggered it. Each release says how long the service was slowed.
 
-Beside the log, `pressure-guard.jsonl` holds the same events as JSON plus a sample of every scan: memory, heat, each core cluster's load, what agent work is doing, and how long you waited. Your wait is measured two ways: pages your apps had to read back from disk or swap (agent work left out), and how late a high-priority thread inside pressure-guard wakes up, which is how late your clicks would be served. It is written for coding agents to investigate a slowdown and tune the settings; [docs/agents/logs.md](docs/agents/logs.md) lists every field and the queries to start from.
+Beside the log, `pressure-guard.jsonl` holds the same events as JSON plus a sample of every scan: memory, heat, each core cluster's load, what agent work is doing, and how long you waited. Your wait is measured two ways: pages your apps had to read back from disk or swap (agent work left out), and how late a high-priority thread inside pressure-guard wakes up, which is how late your clicks would be served. It is written for coding agents to investigate a slowdown and tune the settings: `pressure-guard summary --since 1d` reviews a window in seven lines, `pressure-guard log --since 1h --brief` prints it one short line per entry (`--follow` to watch live), and [docs/agents/logs.md](docs/agents/logs.md) lists every field and the queries to start from.
 
 Configuration: copy `config.example.toml` (Homebrew puts it in `$(brew --prefix)/share/pressure-guard/`) to `~/.config/pressure-guard/config.toml`. Saved changes apply on the next scan, without a restart; `pkill -HUP pressure-guard` applies them at once. An invalid file is logged and the previous settings stay in force.
