@@ -3,7 +3,7 @@ use crate::system::{self, AgentWork, Probe, Snapshot, Stress};
 use crate::friendly_duration;
 use crate::journal::log;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 pub const QUIET_RUNNER_LOSES_ITS_TURN_AFTER: Duration = Duration::from_secs(3);
@@ -16,6 +16,20 @@ pub struct Turns {
     rota: Option<Rota>,
     held: BTreeSet<u32>,
     short: bool,
+    ledger: Ledger,
+}
+
+#[derive(Debug, Default)]
+struct Ledger {
+    jobs: BTreeMap<u32, JobRecord>,
+    recorded_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct JobRecord {
+    name: String,
+    held: Duration,
+    peak_footprint_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,7 +65,7 @@ pub struct Activity {
 
 impl Turns {
     pub fn new(dry_run: bool) -> Turns {
-        Turns { dry_run, rota: None, held: BTreeSet::new(), short: false }
+        Turns { dry_run, rota: None, held: BTreeSet::new(), short: false, ledger: Ledger::default() }
     }
 
     pub fn recover_from_previous_run(&self, config: &Config) {
@@ -84,14 +98,20 @@ impl Turns {
         };
         let before = self.rota.take();
         let after = next_rota(before.clone(), &jobs, memory, turn, now);
-        announce(before.as_ref(), after.as_ref(), snapshot, probe, turn, now);
+        let queue = after.as_ref().map_or(&[][..], |rota| &rota.queue);
+        self.ledger.record(queue, &self.held, now, system::process_name, |pid| probe.memory_footprint(pid));
+        announce(before.as_ref(), after.as_ref(), snapshot, probe, turn, now, &self.ledger);
         self.hold_only(after.as_ref().map(|rota| rota.waiting().iter().copied().collect()).unwrap_or_default());
+        if after.is_none() {
+            self.ledger = Ledger::default();
+        }
         self.rota = after;
     }
 
     pub fn stop(&mut self) {
         self.hold_only(BTreeSet::new());
         self.rota = None;
+        self.ledger = Ledger::default();
     }
 
     pub fn taking_their_turn(&self) -> BTreeSet<u32> {
@@ -115,6 +135,38 @@ impl Turns {
             let _ = system::resume(*pid);
         }
         self.held = waiting.into_iter().filter(|pid| system::is_held(*pid) || system::hold(*pid).is_ok()).collect();
+    }
+}
+
+impl Ledger {
+    fn record(
+        &mut self,
+        queue: &[u32],
+        held: &BTreeSet<u32>,
+        now: Instant,
+        name: impl Fn(u32) -> String,
+        footprint: impl Fn(u32) -> Option<u64>,
+    ) {
+        let since_last = self.recorded_at.map_or(Duration::ZERO, |at| now - at);
+        self.recorded_at = Some(now);
+        let jobs: BTreeSet<u32> = queue.iter().chain(held).copied().collect();
+        for pid in jobs {
+            let job = self.jobs.entry(pid).or_insert_with(|| JobRecord {
+                name: name(pid),
+                held: Duration::ZERO,
+                peak_footprint_bytes: 0,
+            });
+            job.peak_footprint_bytes = job.peak_footprint_bytes.max(footprint(pid).unwrap_or(0));
+            if held.contains(&pid) {
+                job.held += since_last;
+            }
+        }
+    }
+
+    fn longest_held_first(&self) -> Vec<(u32, &JobRecord)> {
+        let mut jobs: Vec<(u32, &JobRecord)> = self.jobs.iter().map(|(pid, job)| (*pid, job)).collect();
+        jobs.sort_by_key(|(pid, job)| (std::cmp::Reverse(job.held), *pid));
+        jobs
     }
 }
 
@@ -262,7 +314,15 @@ fn half(jobs: usize) -> usize {
     (jobs / 2).max(1)
 }
 
-fn announce(before: Option<&Rota>, after: Option<&Rota>, snapshot: &Snapshot, probe: &Probe, turn: Duration, now: Instant) {
+fn announce(
+    before: Option<&Rota>,
+    after: Option<&Rota>,
+    snapshot: &Snapshot,
+    probe: &Probe,
+    turn: Duration,
+    now: Instant,
+    ledger: &Ledger,
+) {
     match (before, after) {
         (None, Some(rota)) => log(
             "turns_started",
@@ -300,10 +360,11 @@ fn announce(before: Option<&Rota>, after: Option<&Rota>, snapshot: &Snapshot, pr
         (Some(earlier), None) => log(
             "turns_ended",
             &format!(
-                "memory has room again: agent jobs stopped taking turns after {}",
+                "memory has room again: agent jobs stopped taking turns after {}{}",
                 friendly_duration(now - earlier.since),
+                longest_wait(ledger),
             ),
-            json!({ "after_seconds": (now - earlier.since).as_secs() }),
+            json!({ "after_seconds": (now - earlier.since).as_secs(), "jobs": describe_ledger(ledger) }),
         ),
         _ => {}
     }
@@ -323,6 +384,30 @@ fn shortage(snapshot: &Snapshot) -> String {
         return "memory pressure critical".to_string();
     }
     format!("{:.0} MB repacked a second", snapshot.repacked_megabytes_per_second)
+}
+
+fn longest_wait(ledger: &Ledger) -> String {
+    match ledger.longest_held_first().first() {
+        Some((pid, job)) if !job.held.is_zero() => {
+            format!("; the longest wait was {} ({pid}), {}", job.name, friendly_duration(job.held))
+        }
+        _ => String::new(),
+    }
+}
+
+fn describe_ledger(ledger: &Ledger) -> Vec<Value> {
+    ledger
+        .longest_held_first()
+        .into_iter()
+        .map(|(pid, job)| {
+            json!({
+                "pid": pid,
+                "name": job.name,
+                "held_seconds": job.held.as_secs(),
+                "peak_footprint_mb": job.peak_footprint_bytes >> 20,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -582,5 +667,24 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!((while_waiting, after), (true, (false, true)));
+    }
+
+    #[test]
+    fn the_ledger_counts_each_jobs_time_held_and_its_peak_footprint_across_the_rota() {
+        let start = Instant::now();
+        let mut ledger = Ledger::default();
+        let name = |pid: u32| format!("job {pid}");
+        let footprints = [(1, 300u64 << 20), (2, 5500 << 20), (3, 400 << 20)];
+        let footprint = |pid: u32| footprints.iter().find(|(job, _)| *job == pid).map(|(_, bytes)| *bytes);
+        ledger.record(&[1, 2, 3], &BTreeSet::new(), start, name, footprint);
+        ledger.record(&[1, 2, 3], &BTreeSet::from([2, 3]), start + Duration::from_secs(10), name, footprint);
+        ledger.record(&[2, 1], &BTreeSet::from([2, 3]), start + Duration::from_secs(25), name, |_| Some(100 << 20));
+        let summary: Vec<(u32, u64, u64)> = ledger
+            .longest_held_first()
+            .into_iter()
+            .map(|(pid, job)| (pid, job.held.as_secs(), job.peak_footprint_bytes >> 20))
+            .collect();
+        assert_eq!(summary, vec![(2, 25, 5500), (3, 25, 400), (1, 0, 300)]);
+        assert_eq!(longest_wait(&ledger), "; the longest wait was job 2 (2), 25s");
     }
 }

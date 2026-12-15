@@ -799,6 +799,11 @@ pub fn set_background(pid: u32, background: bool) -> std::io::Result<()> {
     if status == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
+pub fn is_alive(pid: u32) -> bool {
+    let status = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    status == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 pub fn is_held(pid: u32) -> bool {
     bsd_info(pid).is_some_and(|info| info.pbi_status == libc::SSTOP)
 }
@@ -897,7 +902,15 @@ pub fn set_niceness(pid: u32, nice: i32) -> std::io::Result<()> {
 pub struct ProjectMemory {
     pub directory: PathBuf,
     pub bytes: u64,
-    pub programs: Vec<(String, u64)>,
+    pub programs: Vec<ProgramMemory>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct ProgramMemory {
+    pub name: String,
+    pub bytes: u64,
+    pub largest_pid: u32,
+    pub largest_bytes: u64,
 }
 
 pub fn memory_by_project() -> Vec<ProjectMemory> {
@@ -917,7 +930,7 @@ pub fn memory_by_project() -> Vec<ProjectMemory> {
         projects
             .entry(root.clone())
             .or_insert_with(|| ProjectMemory { directory: root, bytes: 0, programs: Vec::new() })
-            .add(program_label(pid), bytes);
+            .add(pid, program_label(pid), bytes);
     }
     let mut projects: Vec<ProjectMemory> = projects.into_values().collect();
     projects.sort_by_key(|project| Reverse(project.bytes));
@@ -925,13 +938,23 @@ pub fn memory_by_project() -> Vec<ProjectMemory> {
 }
 
 impl ProjectMemory {
-    fn add(&mut self, program: String, bytes: u64) {
+    fn add(&mut self, pid: u32, name: String, bytes: u64) {
         self.bytes += bytes;
-        match self.programs.iter_mut().find(|(name, _)| *name == program) {
-            Some((_, total)) => *total += bytes,
-            None => self.programs.push((program, bytes)),
+        match self.programs.iter_mut().find(|program| program.name == name) {
+            Some(program) => program.add(pid, bytes),
+            None => self.programs.push(ProgramMemory { name, bytes, largest_pid: pid, largest_bytes: bytes }),
         }
-        self.programs.sort_by_key(|(_, bytes)| Reverse(*bytes));
+        self.programs.sort_by_key(|program| Reverse(program.bytes));
+    }
+}
+
+impl ProgramMemory {
+    fn add(&mut self, pid: u32, bytes: u64) {
+        self.bytes += bytes;
+        if bytes > self.largest_bytes {
+            self.largest_pid = pid;
+            self.largest_bytes = bytes;
+        }
     }
 }
 
@@ -947,9 +970,9 @@ impl fmt::Display for ProjectMemory {
         let programs: Vec<String> = self
             .programs
             .iter()
-            .filter(|(_, bytes)| *bytes >= SMALLEST_SHOWN)
+            .filter(|program| program.bytes >= SMALLEST_SHOWN)
             .take(PROGRAMS_SHOWN)
-            .map(|(name, bytes)| format!("{name} {}", gigabytes(*bytes)))
+            .map(|program| format!("{} {}", program.name, gigabytes(program.bytes)))
             .collect();
         write!(formatter, "{directory}: {} ({})", gigabytes(self.bytes), programs.join(", "))
     }
@@ -1004,6 +1027,32 @@ pub fn memory_footprint(pid: u32) -> Option<u64> {
     let mut usage: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
     let status = unsafe { libc::proc_pid_rusage(pid as libc::c_int, libc::RUSAGE_INFO_V0, (&raw mut usage).cast()) };
     (status == 0).then_some(usage.ri_phys_footprint)
+}
+
+pub fn swap_used_megabytes() -> Option<u64> {
+    let mut usage: libc::xsw_usage = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<libc::xsw_usage>();
+    let status = unsafe {
+        libc::sysctlbyname(c"vm.swapusage".as_ptr(), (&raw mut usage).cast(), &mut size, std::ptr::null_mut(), 0)
+    };
+    (status == 0).then_some(usage.xsu_used >> 20)
+}
+
+pub fn disk_free_gigabytes() -> Option<u64> {
+    let mut volume: libc::statfs = unsafe { std::mem::zeroed() };
+    let status = unsafe { libc::statfs(c"/".as_ptr(), &raw mut volume) };
+    (status == 0).then_some((volume.f_bavail * u64::from(volume.f_bsize)) >> 30)
+}
+
+pub fn seconds_since_user_input() -> u64 {
+    const HID_SYSTEM_STATE: i32 = 1;
+    const ANY_INPUT_EVENT: u32 = u32::MAX;
+    unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT_EVENT) as u64 }
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
 }
 
 #[cfg(test)]
@@ -1156,9 +1205,27 @@ mod tests {
         let crate_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let projects = memory_by_project();
         let own = projects.iter().find(|project| project.directory == crate_root).expect("this test's own project");
-        let test_binary = own.programs.iter().find(|(name, _)| name.starts_with("pressure_guard"));
-        assert!(test_binary.is_some_and(|(_, bytes)| *bytes > 0), "{own}");
+        let test_binary = own.programs.iter().find(|program| program.name.starts_with("pressure_guard"));
+        assert!(test_binary.is_some_and(|program| program.bytes > 0 && program.largest_pid > 0), "{own}");
         assert!(projects.windows(2).all(|pair| pair[0].bytes >= pair[1].bytes));
+    }
+
+    #[test]
+    fn each_program_names_its_largest_process_so_a_memory_hog_can_be_traced_to_its_pid() {
+        let mut project = ProjectMemory { directory: PathBuf::from("/project"), bytes: 0, programs: Vec::new() };
+        project.add(11, "tsc".to_string(), 300 << 20);
+        project.add(12, "tsc".to_string(), 5500 << 20);
+        project.add(13, "tsc".to_string(), 400 << 20);
+        project.add(14, "node".to_string(), 200 << 20);
+        let tsc = &project.programs[0];
+        assert_eq!((tsc.name.as_str(), tsc.bytes, tsc.largest_pid, tsc.largest_bytes), ("tsc", 6200 << 20, 12, 5500 << 20));
+        assert_eq!(project.bytes, 6400 << 20);
+    }
+
+    #[test]
+    fn swap_and_free_disk_are_readable_without_root() {
+        assert!(swap_used_megabytes().is_some());
+        assert!(disk_free_gigabytes().is_some_and(|gigabytes| gigabytes > 0));
     }
 
     #[test]
@@ -1344,6 +1411,16 @@ mod tests {
             let _ = child.kill();
             assert_eq!(ended_by, Some(signal), "a held process, never resumed");
         }
+    }
+
+    #[test]
+    fn a_process_that_exited_and_was_reaped_is_no_longer_alive() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        assert!(is_alive(child.id()));
+        assert!(is_alive(1), "launchd belongs to root and still reads as alive");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!is_alive(child.id()));
     }
 
     fn command_line_of(words: &[&str]) -> Vec<String> {

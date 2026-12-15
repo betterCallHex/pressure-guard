@@ -1,6 +1,6 @@
 use crate::config::home;
 use crate::policy::Throttle;
-use crate::system::set_background;
+use crate::system::{is_alive, set_background};
 use crate::friendly_duration;
 use crate::journal::log;
 use serde_json::{json, Value};
@@ -50,10 +50,19 @@ impl Enforcer {
         for pid in released {
             let Some(held) = self.throttled.remove(&pid) else { continue };
             let slowed_for = (Timestamp::now() - held.since).unsigned_abs();
+            let fields = json!({ "pid": pid, "name": held.name, "slowed_seconds": slowed_for.as_secs() });
+            if !is_alive(pid) {
+                log(
+                    "service_exited",
+                    &format!("{} ({pid}) exited after {} slowed", held.name, friendly_duration(slowed_for)),
+                    fields,
+                );
+                continue;
+            }
             self.act(
                 "service_restored",
                 &format!("restore normal priority for {} ({pid}) after {}", held.name, friendly_duration(slowed_for)),
-                json!({ "pid": pid, "name": held.name, "slowed_seconds": slowed_for.as_secs() }),
+                fields,
                 || set_background(pid, false),
             );
         }
