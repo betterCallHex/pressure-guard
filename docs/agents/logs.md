@@ -27,13 +27,16 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 | `memory.repacked_mb_per_second` | memory the compressor packed and unpacked again, a second; the thrashing signal |
 | `memory.thrashing` | at or above `thrashing_megabytes_per_second` while `memory.swapped.out_mb_per_second` is 10 or more. Swap-ins alone never count: they are memory read back, which a Mac with room does too |
 | `memory.swapped.in_mb_per_second`, `memory.swapped.out_mb_per_second` | the whole Mac's swap traffic since the previous reading (at most a second old). Swap-ins beside the user's page-ins mean the user waited on swapped memory; page-ins with no swap-ins are file reads |
+| `memory.swap_used_mb` | swap in use on the boot volume (`vm.swapusage`) |
+| `disk_free_gb` | free space on the boot volume, which swap and agents' builds share |
 | `thermal` | `normal`, `elevated` (serious) or `critical` |
 | `cpu_busy_percent` | busy % of each core cluster since the previous scan (`efficiency`, `performance`) |
 | `saturated_clusters` | clusters at or above `busy_cpu_percent` |
 | `busiest_processes` | the three processes using the most CPU since the previous scan (at least 1%): `pid`, `name`, `cpu_percent` (100 = one core), `agent_work`. Only the user's own processes: root's, such as WindowServer and `kernel_task`, are not readable |
+| `user_wait.seconds_since_input` | seconds since the last keyboard, mouse or trackpad input: near 0 while the user is at the Mac, so a wait counts only when it is low |
 | `user_wait.app_page_ins_per_second` | pages the user's apps (and their helpers) read from disk or swap, a second; a page is 16 KB on Apple silicon (`sysctl hw.pagesize`). Agent work is left out, even when an app launched it. Includes file-backed page-ins, such as an app opening a file, so a high value alone does not establish that the user waited; compare swap-ins and `wake_up_lateness` in the same sample |
 | `user_wait.paging_apps` | the three apps paging in the most: `pid`, `name`, `page_ins_per_second` |
-| `user_wait.wake_up_lateness` | a user-interactive QoS thread inside pressure-guard sleeps 50 ms over and over; how late it woke since the previous scan: `wake_ups`, `max_ms`, `mean_ms`, `over_a_frame` (later than 16 ms), `over_100_ms` (a lag the user feels). macOS runs user-interactive work on the performance cores first, as it does the main threads of the user's apps, so saturated efficiency cores alone barely move it. Inside an agent session the guard's background mode stretches its timers to about 90 ms: read it only from the launchd daemon |
+| `user_wait.wake_up_lateness` | a user-interactive QoS thread inside pressure-guard sleeps 50 ms over and over; how late it woke since the previous scan: `wake_ups`, `max_ms`, `mean_ms`, `over_a_frame` (later than 16 ms), `over_100_ms` (a lag the user feels). macOS runs user-interactive work on the performance cores first, as it does the main threads of the user's apps, so saturated efficiency cores alone barely move it. Inside an agent session the guard's background mode stretches its timers to about 90 ms: read it only from the launchd daemon. It sees CPU lag, not memory stalls: its resting `max_ms` of about 5 ms is timer slack, and it stayed there through scans that stalled 7.5 s while the user's apps swapped in 160 MB a second (2026-12-15), so read memory waits from page-ins and swap-ins |
 | `agent_work.agents` | agent programs found (`agent_programs`) |
 | `agent_work.processes` | every process counted as agent work |
 | `agent_work.idle` | of those, idle for `agent_idle_seconds` |
@@ -53,18 +56,19 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 | `stopped` | clean exit; everything restored | `cause` (`SIGTERM`, `SIGINT`, `the event loop ended`); a start with no `stopped` before it means a crash or a kill |
 | `woken` | an event woke a scan | `reason` |
 | `condition` | the memory, heat or CPU condition changed | `memory_pressure`, `thrashing`, `free_percent`, `repacked_mb_per_second`, `swapped`, `thermal`, `saturated_clusters` |
-| `memory_user` | memory pressure turned critical; one per project, biggest first | `directory`, `bytes`, `programs[{name, bytes}]` |
+| `memory_user` | memory pressure turned critical; one per project, biggest first | `directory`, `bytes`, `programs[{name, bytes, largest_pid, largest_bytes}]`; `largest_pid` matches the program to the pids in samples and turn events |
 | `scan_interval` | the interval changed | `seconds` |
 | `agent_yields` | a new agent got `nice` | `pid`, `name`, `nice` |
 | `agent_work_to_background` | the first agent processes entered background mode after none were there; `changed` distinguishes a priority change from work that was already backgrounded | `pressure` (memory and heat only), `scope` (`idle`: only idle work; `all`: heat in the last `agent_release_after_seconds`, or saturated performance cores or thrashing in this reading), `requested`, `moved`, `changed`, `restored` |
 | `agent_work_to_full_speed` | the last agent processes left background mode: a calm `agent_release_after_seconds` passed, the performance cores stopped reading saturated, or the mode stays in the background (under pressure, or less than a calm `agent_release_after_seconds` since) with no agent process idle | `restored`, `background_seconds` |
 | `turns_started` | memory short: memory-heavy jobs take turns. This includes critical pressure, thrashing, or elevated pressure with swap-out | `memory_pressure`, `repacked_mb_per_second`, `turn_seconds`, `running[]`, `waiting[]` (each `{pid, name, footprint_mb}`) |
 | `turns_resized` | the number running at once changed | `memory_pressure`, `repacked_mb_per_second`, `swapped`, `running[]`, `waiting[]` |
-| `turns_ended` | memory has room again | `after_seconds` |
+| `turns_ended` | memory has room again | `after_seconds`, `jobs[]` (every job the rota saw, longest held first: `{pid, name, held_seconds, peak_footprint_mb}`) |
 | | | Turn events fire only when turns start, end, or change how many run at once. Jobs that join the queue in between (only while memory is short) show only in each sample's `agent_work.waiting_their_turn`, so a sample can list more jobs waiting than the last turn event did |
 | `turns_recovered` | start-up resumed jobs a previous run left held | `resumed` |
 | `service_slowed` | a macOS service went to background priority | `pid`, `name`, `cpu_percent`, `reason` (`runaway`, `stress`, `still_cooling`), `because` |
 | `service_restored` | it was released | `pid`, `name`, `slowed_seconds` |
+| `service_exited` | it exited while slowed | `pid`, `name`, `slowed_seconds` |
 | `services_recovered` | start-up restored services a previous run left slowed | `restored` |
 | `action_failed` | a priority change failed for a reason other than the process being gone | `action`, `error`, plus the action's fields |
 | `watchdog_*` | the watchdog restarted, found a freeze, restored, saved stacks or killed the daemon | `pid`, `path`, `restored`, `resumed`, `exit`, `error` |
@@ -79,7 +83,13 @@ Did the user wait today, and when:
 
 ```sh
 jq -c 'select(.event=="sample" and (.user_wait.wake_up_lateness.over_100_ms > 0 or .user_wait.app_page_ins_per_second > 500))
-  | {time, lag: .user_wait.wake_up_lateness, page_ins: .user_wait.app_page_ins_per_second, apps: .user_wait.paging_apps, memory}' $J
+  | {time, away: .user_wait.seconds_since_input, lag: .user_wait.wake_up_lateness, page_ins: .user_wait.app_page_ins_per_second, apps: .user_wait.paging_apps, memory}' $J
+```
+
+Which jobs waited longest for a turn, and how big they grew:
+
+```sh
+jq -c 'select(.event=="turns_ended") | {time, after_seconds, jobs: [.jobs[] | select(.held_seconds > 0)][:5]}' $J
 ```
 
 What the guard was doing around a moment the user reports a freeze (here 14:07):

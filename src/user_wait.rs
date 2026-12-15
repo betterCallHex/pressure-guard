@@ -8,6 +8,7 @@ const FELT: Duration = Duration::from_millis(100);
 
 #[derive(Serialize, Debug, Clone, Default, PartialEq)]
 pub struct UserWait {
+    pub seconds_since_input: u64,
     pub app_page_ins_per_second: f64,
     pub paging_apps: Vec<PagingApp>,
     pub wake_up_lateness: Lateness,

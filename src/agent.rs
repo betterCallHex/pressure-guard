@@ -185,7 +185,9 @@ impl Agent {
                     "repacked_mb_per_second": snapshot.repacked_megabytes_per_second.round(),
                     "thrashing": snapshot.is_thrashing(&self.config),
                     "swapped": snapshot.swapping,
+                    "swap_used_mb": system::swap_used_megabytes(),
                 },
+                "disk_free_gb": system::disk_free_gigabytes(),
                 "thermal": snapshot.thermal.label(),
                 "cpu_busy_percent": self.probe.cluster_busy_percent(),
                 "saturated_clusters": snapshot.saturated_clusters,
@@ -206,7 +208,12 @@ impl Agent {
 
     fn user_wait(&self, work: &system::AgentWork) -> UserWait {
         let (app_page_ins_per_second, paging_apps) = self.probe.app_page_ins(&work.everything);
-        UserWait { app_page_ins_per_second, paging_apps, wake_up_lateness: self.lateness.take() }
+        UserWait {
+            seconds_since_input: system::seconds_since_user_input(),
+            app_page_ins_per_second,
+            paging_apps,
+            wake_up_lateness: self.lateness.take(),
+        }
     }
 
     pub fn reload_config(&mut self) {
@@ -319,12 +326,10 @@ impl Agent {
 fn log_biggest_memory_users() {
     const PROJECTS_LOGGED: usize = 5;
     for project in system::memory_by_project().iter().take(PROJECTS_LOGGED) {
-        let programs: Vec<_> =
-            project.programs.iter().map(|(name, bytes)| json!({ "name": name, "bytes": bytes })).collect();
         log(
             "memory_user",
             &format!("  using memory: {project}"),
-            json!({ "directory": project.directory, "bytes": project.bytes, "programs": programs }),
+            json!({ "directory": project.directory, "bytes": project.bytes, "programs": project.programs }),
         );
     }
 }
