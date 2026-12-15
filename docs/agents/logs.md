@@ -5,11 +5,11 @@ pressure-guard writes two logs side by side:
 - `pressure-guard.log`: one sentence per change, written for the user.
 - `pressure-guard.jsonl`: the same events as JSON, plus a `sample` on every scan. Written for agents: query it, don't read it top to bottom.
 
-Under Homebrew both live in `/opt/homebrew/var/log/`. From `./install.sh` they live in `~/Library/Logs/`. The JSON log sits beside whatever file launchd sends stdout to. When stdout is a terminal (a `--dry-run` by hand) there is no JSON log; redirect stdout to a file to get one. The JSON log rolls over to `pressure-guard.jsonl.1` at 64 MB. `pressure-guard log` finds the installed log, reads both files oldest first, and keeps the lines in a window (`--since`, `--until`: `10m`, `2h`, `1d` ago, or a local time such as `2026-12-15T14:05`) and of the events named (`--event sample,turns_started`); `--file` reads a copied or dry-run log instead. Pipe it into `jq` for the fields, or add `--brief` for one short line per entry (a sample's signals, another event's message), the cheapest way to read a window. `--follow` keeps printing lines as they are written, across rollovers: run it under a monitor to watch a change take effect. `pressure-guard summary --since 1d` reviews a window in seven lines (time shares weigh each reading by the gap to the next, capped at a minute, so sleep and restarts do not count); start a review there and drill into the moments it names.
+Under Homebrew both live in `/opt/homebrew/var/log/`. From `./install.sh` they live in `~/Library/Logs/`. The JSON log sits beside whatever file launchd sends stdout to. When stdout is a terminal (a `--dry-run` by hand) there is no JSON log; redirect stdout to a file to get one. The JSON log rolls over to `pressure-guard.jsonl.1` at 64 MB. `pgd log` finds the installed log, reads both files oldest first, and keeps the lines in a window (`--since`, `--until`: `10m`, `2h`, `1d` ago, or a local time such as `2026-12-15T14:05`) and of the events named (`--event sample,turns_started`); `--file` reads a copied or dry-run log instead. Pipe it into `jq` for the fields, or add `--brief` for one short line per entry (a sample's signals, another event's message), the cheapest way to read a window. `--follow` keeps printing lines as they are written, across rollovers: run it under a monitor to watch a change take effect. `pgd summary --since 1d` reviews a window in seven lines (time shares weigh each reading by the gap to the next, capped at a minute, so sleep and restarts do not count); start a review there and drill into the moments it names.
 
 Each line is one object with `time` (RFC 3339, local offset, milliseconds) and `event`. Every event that also reaches the readable log carries its sentence as `message`. `sample` has no `message`.
 
-Every line from a dry run (`--dry-run`) carries `"dry_run": true`: nothing it describes was done to any process, even where the `message` reads as if it was. A dry run beside the installed guard reads the system the installed guard shapes, so processes it finds in background mode or held were put there by the installed guard, not by the dry run. To try a build or a config without touching the user's, give it a scratch home and a log file: `mkdir -p $S/home/.config/pressure-guard && cp my.toml $S/home/.config/pressure-guard/config.toml && HOME=$S/home ./target/release/pressure-guard --dry-run > $S/dry.log &`, then read it with `pressure-guard summary --file $S/dry.jsonl` or `log --file $S/dry.jsonl --brief`, and stop it with `kill %1`.
+Every line from a dry run (`--dry-run`) carries `"dry_run": true`: nothing it describes was done to any process, even where the `message` reads as if it was. A dry run beside the installed guard reads the system the installed guard shapes, so processes it finds in background mode or held were put there by the installed guard, not by the dry run. To try a build or a config without touching the user's, give it a scratch home and a log file: `mkdir -p $S/home/.config/pressure-guard && cp my.toml $S/home/.config/pressure-guard/config.toml && HOME=$S/home ./target/release/pressure-guard --dry-run > $S/dry.log &`, then read it with `pgd summary --file $S/dry.jsonl` or `log --file $S/dry.jsonl --brief`, and stop it with `kill %1`.
 
 ## `sample`: what the Mac looked like at each scan
 
@@ -80,61 +80,61 @@ In a dry run, slowing a macOS service also says so in its `message` (`[dry run] 
 Did the user wait today, and when:
 
 ```sh
-pressure-guard log --since 1d --event sample | jq -c 'select(.user_wait.wake_up_lateness.over_100_ms > 0 or .user_wait.app_page_ins_per_second > 500)
+pgd log --since 1d --event sample | jq -c 'select(.user_wait.wake_up_lateness.over_100_ms > 0 or .user_wait.app_page_ins_per_second > 500)
   | {time, away: .user_wait.seconds_since_input, lag: .user_wait.wake_up_lateness, page_ins: .user_wait.app_page_ins_per_second, apps: .user_wait.paging_apps, memory}'
 ```
 
 Which jobs waited longest for a turn, and how big they grew:
 
 ```sh
-pressure-guard log --event turns_ended | jq -c '{time, after_seconds, jobs: [.jobs[] | select(.held_seconds > 0)][:5]}'
+pgd log --event turns_ended | jq -c '{time, after_seconds, jobs: [.jobs[] | select(.held_seconds > 0)][:5]}'
 ```
 
 What the guard was doing around a moment the user reports a freeze (here 14:07):
 
 ```sh
-pressure-guard log --since 2026-11-26T14:05 --until 2026-11-26T14:10
+pgd log --since 2026-11-26T14:05 --until 2026-11-26T14:10
 ```
 
 Is `thrashing_megabytes_per_second` set right? Bucket user page-ins by repack rate; the threshold belongs where page-ins start to climb:
 
 ```sh
-pressure-guard log --event sample | jq -r '[(.memory.repacked_mb_per_second/200|floor*200), .user_wait.app_page_ins_per_second] | @tsv' \
+pgd log --event sample | jq -r '[(.memory.repacked_mb_per_second/200|floor*200), .user_wait.app_page_ins_per_second] | @tsv' \
   | sort -n | awk '{s[$1]+=$2; n[$1]++} END {for (k in s) print k" MB/s", n[k]" scans", s[k]/n[k]" page-ins/s"}' | sort -n
 ```
 
 Does taking turns help the user, not just the repack rate? Compare user wait in the minute before `turns_started` with the minutes after.
 
 ```sh
-pressure-guard log --event turns_started,turns_ended,sample | jq -c 'select(.event != "sample" or .agent_work.waiting_their_turn != [])
+pgd log --event turns_started,turns_ended,sample | jq -c 'select(.event != "sample" or .agent_work.waiting_their_turn != [])
   | {time, event, waiting: (.agent_work.waiting_their_turn // .waiting), lag: .user_wait.wake_up_lateness.max_ms, page_ins: .user_wait.app_page_ins_per_second}'
 ```
 
 Is pressure-guard itself light? `scan_ms` over the day:
 
 ```sh
-pressure-guard log --since 1d --event sample | jq -s 'map(.scan_ms) | {scans: length, max: max, mean: (add/length)}'
+pgd log --since 1d --event sample | jq -s 'map(.scan_ms) | {scans: length, max: max, mean: (add/length)}'
 ```
 
 When a scan is slow, compare its wall time with the stage timings:
 
 ```sh
-pressure-guard log --event sample | jq -c 'select(.scan_ms>100) | {time, scan_ms, scan_stages_ms, probe_stages_ms, agent_work}'
+pgd log --event sample | jq -c 'select(.scan_ms>100) | {time, scan_ms, scan_stages_ms, probe_stages_ms, agent_work}'
 ```
 
 Are app page-ins paired with swap-ins or wake-up lateness? Page-ins can also be file reads:
 
 ```sh
-pressure-guard log --event sample | jq -c 'select(.user_wait.app_page_ins_per_second>500) | {time, app_page_ins_per_second: .user_wait.app_page_ins_per_second, swap_in_mb_per_second: .memory.swapped.in_mb_per_second, wake_up_lateness: .user_wait.wake_up_lateness}'
+pgd log --event sample | jq -c 'select(.user_wait.app_page_ins_per_second>500) | {time, app_page_ins_per_second: .user_wait.app_page_ins_per_second, swap_in_mb_per_second: .memory.swapped.in_mb_per_second, wake_up_lateness: .user_wait.wake_up_lateness}'
 ```
 
 Which projects hold memory when it runs out:
 
 ```sh
-pressure-guard log --event memory_user | jq -c '{time, directory, gb: (.bytes/1073741824*10|round/10), programs}'
+pgd log --event memory_user | jq -c '{time, directory, gb: (.bytes/1073741824*10|round/10), programs}'
 ```
 
-Which processes count as agent work now, and in which mode: `pressure-guard agents`. Whether the daemon runs, which version, and its latest reading: `pressure-guard status`.
+Which processes count as agent work now, and in which mode: `pgd agents`. Whether the daemon runs, which version, and its latest reading: `pgd status`. `pgd` is `pressure-guard`'s short name; either works.
 
 ## Using the logs to improve pressure-guard
 

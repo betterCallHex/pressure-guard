@@ -4,7 +4,46 @@
 
 # pressure-guard
 
-A background agent for macOS that keeps the Mac responsive while many coding agents (Claude Code, Codex) work in parallel. It never ends, skips or redirects an agent or anything it runs, and every command runs to its end: it makes their work give way to you, swaps their memory before yours when RAM runs short, has their memory-heavy jobs take turns once they hold more memory than the Mac has, and slows down macOS's own background services when they compete with you.
+A background service for macOS (the guard) that keeps the Mac responsive while many coding agents (Claude Code, Codex) work in parallel. It never ends, skips or redirects an agent or anything it runs, and every command runs to its end: it makes their work give way to you, swaps their memory before yours when RAM runs short, has their memory-heavy jobs take turns once they hold more memory than the Mac has, and slows down macOS's own background services when they compete with you.
+
+## Install
+
+```sh
+brew trust --tap betterCallHex/tap
+brew install betterCallHex/tap/pressure-guard
+brew services start pressure-guard
+```
+
+Or from a clone, without Homebrew: `./install.sh` builds it, installs it to `~/.cargo/bin` and starts it at login; `./uninstall.sh` removes it.
+
+## Use it
+
+The command is `pressure-guard`, or `pgd` for short. `pgd` alone (or `pgd --help`) lists every command and flag; a mistyped one suggests the closest.
+
+| Command | Answers |
+|---|---|
+| `pgd status` | Is the guard running, which version and binary, since when? What did the latest scan read? What is slowed or held right now? Where are the logs and config? |
+| `pgd agents` | Which processes count as agent work, heaviest first, with nice level, mode (full speed, background or held) and how each was found |
+| `pgd summary --since 1d` | How a window went, in seven lines: memory, turns, heat, your wait, the guard's own cost |
+| `pgd log --since 1h --brief` | What happened, one short line per scan or event; `--event` picks events, `--follow` watches live, without `--brief` it prints JSON for `jq` |
+| `pgd --dry-run` | What it would do on this Mac, without doing it |
+
+```console
+$ pgd status
+pressure-guard 0.9.1 runs as pid 9352 from /opt/homebrew/Cellar/pressure-guard/0.9.1/bin/pressure-guard, since 2026-12-15 12:57:47.
+Latest scan 27s ago: memory 78% free (normal), 0 MB swap, thermal normal, 57 GB disk free; 32 agent processes, 0 in the background, 0 waiting their turn.
+Logs: /opt/homebrew/var/log/pressure-guard.log and /opt/homebrew/var/log/pressure-guard.jsonl
+Config: /Users/apple/.config/pressure-guard/config.toml, absent: defaults in force
+1 background service slowed:
+  mediaanalysisd (48183), slowed for 2m 4s, at 97% CPU, busy for 3m straight
+2 memory-heavy agent jobs wait for a turn while memory is short: tsc (51377), node (51402)
+```
+
+**Logs.** `pressure-guard.log` has one sentence per change, written for you; each slow-down carries its reason and each release how long it lasted. Beside it, `pressure-guard.jsonl` holds the same events as JSON plus a sample of every scan: memory, heat, each core cluster's load, what agent work is doing, and how long you waited, measured as pages your apps read back from disk or swap and as how late a high-priority thread inside the guard wakes up. Both live in `/opt/homebrew/var/log/` under Homebrew and in `~/Library/Logs/` from `install.sh`. [docs/agents/logs.md](docs/agents/logs.md) lists every field and the queries to start from.
+
+**Config.** Copy `config.example.toml` (Homebrew puts it in `$(brew --prefix)/share/pressure-guard/`) to `~/.config/pressure-guard/config.toml`; each setting is explained there. Saved changes apply on the next scan, without a restart; `pkill -HUP pressure-guard` applies them at once. An invalid file is logged and the previous settings stay in force.
+
+## How it works
 
 **Coding agents and everything they start** (builds, installs, tests, dev servers, headless browsers) run at lower CPU priority (`nice 10`). They keep every core while the CPU has room. `nice` only orders work within a core cluster, so once the performance cores are saturated agent work moves to the efficiency cores (below) and leaves the performance cores to your apps. Saturated efficiency cores alone move nothing: your apps run on the performance cores first, and agent work confined to the efficiency cores would keep them saturated and hold itself there while the performance cores sat idle. New processes inherit the priority from their agent, including ones that detach.
 
@@ -40,59 +79,18 @@ Memory turns also start before the compressor threshold when pressure is elevate
 
 When memory pressure turns critical, the log lists the projects using the most memory and the programs in each, so a slowdown can be traced afterwards.
 
-Nothing is ever closed, or announced with a pop-up. Stopping the agent restores every process it slowed and resumes every job it held, except that agents already running keep `nice 10` until they restart, since macOS lets only root raise priority; if it crashes or is killed, its watchdog resumes the held jobs, launchd restarts it, and the new start restores the rest.
+Nothing is ever closed, or announced with a pop-up. Stopping the guard restores every process it slowed and resumes every job it held, except that agents already running keep `nice 10` until they restart, since macOS lets only root raise priority; if it crashes or is killed, its watchdog resumes the held jobs, launchd restarts it, and the new start restores the rest.
 
 ## If it freezes
 
-A crash is easy: launchd restarts the agent. A freeze is not: a stuck agent keeps running, so launchd leaves it alone, and the services it slowed would stay slow. So the agent starts a watchdog: a second, tiny process (under 2 MB, no CPU) that sleeps on a pipe and wakes only when the agent sends it a heartbeat every 5 s. If 30 s pass with no heartbeat, the watchdog:
+A crash is easy: launchd restarts the guard. A freeze is not: a stuck guard keeps running, so launchd leaves it alone, and the services it slowed would stay slow. So the guard starts a watchdog: a second, tiny process (under 2 MB, no CPU) that sleeps on a pipe and wakes only when the guard sends it a heartbeat every 5 s. If 30 s pass with no heartbeat, the watchdog:
 
-1. restores every process the agent had slowed and resumes every job it held,
-2. saves where the agent was stuck to `~/Library/Logs/pressure-guard-freeze-<time>.txt`,
-3. kills the agent, so launchd starts a fresh one.
+1. restores every process the guard had slowed and resumes every job it held,
+2. saves where the guard was stuck to `~/Library/Logs/pressure-guard-freeze-<time>.txt`,
+3. kills the guard, so launchd starts a fresh one.
 
-Each step goes to the log. If the watchdog itself dies, the agent starts a new one on its next heartbeat; when the agent stops, its watchdog exits with it. The clock pauses while the Mac sleeps, so waking up never counts as a freeze.
+Each step goes to the log. If the watchdog itself dies, the guard starts a new one on its next heartbeat; when the guard stops, its watchdog exits with it. The clock pauses while the Mac sleeps, so waking up never counts as a freeze.
 
 ## How it stays light
 
 It is event-driven: macOS wakes it when the heat level changes (`NSProcessInfoThermalStateDidChangeNotification`) and at the kernel's own memory warnings (a GCD memory-pressure source, which fired at none of 82 rises to elevated pressure on the Mac this was built on). Between events it scans every 30 s while calm and every 5 s under stress or while a background service runs hot, so CPU saturation and a stuck background service are still caught. Once a second it reads the kernel's memory counters to catch memory starting to thrash or its pressure rising, which no macOS event announces in time, and it scans every second while jobs take turns. A burst of events is folded into at most one scan a second, so a flapping pressure signal can't make it add load. It runs as an interactive launchd job, so launchd's background throttling can't make it lag behind a slowdown. Each scan reads CPU time straight from the kernel (`proc_pid_rusage`) and looks up names and app ownership only for the few processes busy enough to matter. Measured on a Mac with 570 processes: about 0.35 ms of CPU per scan, 0.02 s of CPU per two calm minutes, 7 MB of memory. The thread that measures your wait wakes 20 times a second and adds about 0.03 s of CPU per 45 calm seconds and 1 MB of memory.
-
-## Install
-
-```sh
-brew trust --tap betterCallHex/tap
-brew install betterCallHex/tap/pressure-guard
-brew services start pressure-guard
-```
-
-Log: `$(brew --prefix)/var/log/pressure-guard.log`.
-
-Or from a clone, without Homebrew:
-
-```sh
-./install.sh            # builds, installs to ~/.cargo/bin, starts at login
-tail -f ~/Library/Logs/pressure-guard.log
-./uninstall.sh
-```
-
-Watch what it would do without acting: `cargo run --release -- --dry-run`.
-
-See whether it runs, what it last measured, and what is slowed right now, and why:
-
-```console
-$ pressure-guard status
-pressure-guard 0.9.0 runs as pid 9352 from /opt/homebrew/Cellar/pressure-guard/0.9.0/bin/pressure-guard, since 2026-12-15 12:57:47.
-Latest scan 27s ago: memory 78% free (normal), 0 MB swap, thermal normal, 57 GB disk free; 32 agent processes, 0 in the background, 0 waiting their turn.
-Logs: /opt/homebrew/var/log/pressure-guard.log and /opt/homebrew/var/log/pressure-guard.jsonl
-Config: /Users/apple/.config/pressure-guard/config.toml, absent: defaults in force
-1 background service slowed:
-  mediaanalysisd (48183), slowed for 2m 4s, at 97% CPU, busy for 3m straight
-2 memory-heavy agent jobs wait for a turn while memory is short: tsc (51377), node (51402)
-```
-
-`pressure-guard agents` lists the processes it counts as agent work, heaviest first, with each one's nice level, mode (full speed, background or held) and how it was found. `pressure-guard` with no command lists every command and flag (launchd's start is the one bare run that starts the guard), and a mistyped one suggests the closest.
-
-Each slow-down in the log carries the same reason: the CPU %, plus either how long the service ran hot or which pressure (memory, thermal) triggered it. Each release says how long the service was slowed.
-
-Beside the log, `pressure-guard.jsonl` holds the same events as JSON plus a sample of every scan: memory, heat, each core cluster's load, what agent work is doing, and how long you waited. Your wait is measured two ways: pages your apps had to read back from disk or swap (agent work left out), and how late a high-priority thread inside pressure-guard wakes up, which is how late your clicks would be served. It is written for coding agents to investigate a slowdown and tune the settings: `pressure-guard summary --since 1d` reviews a window in seven lines, `pressure-guard log --since 1h --brief` prints it one short line per entry (`--follow` to watch live), and [docs/agents/logs.md](docs/agents/logs.md) lists every field and the queries to start from.
-
-Configuration: copy `config.example.toml` (Homebrew puts it in `$(brew --prefix)/share/pressure-guard/`) to `~/.config/pressure-guard/config.toml`. Saved changes apply on the next scan, without a restart; `pkill -HUP pressure-guard` applies them at once. An invalid file is logged and the previous settings stay in force.

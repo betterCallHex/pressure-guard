@@ -29,11 +29,17 @@ use user_wait::LatenessProbe;
 use watchdog::Watchdog;
 
 fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let mut arguments = std::env::args();
+    let invoked_as = arguments
+        .next()
+        .and_then(|program| Some(std::path::Path::new(&program).file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "pressure-guard".to_string());
+    let named = |text: &str| text.replace("pressure-guard", &invoked_as);
+    let arguments: Vec<String> = arguments.collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] if started_by_launchd() => run(false),
         [] => {
-            println!("{}", cli::HELP);
+            println!("{}", named(cli::HELP));
             ExitCode::SUCCESS
         }
         ["run"] => run(false),
@@ -43,7 +49,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["--help" | "-h" | "help"] => {
-            println!("{}", cli::HELP);
+            println!("{}", named(cli::HELP));
             ExitCode::SUCCESS
         }
         ["status"] => {
@@ -57,7 +63,7 @@ fn main() -> ExitCode {
         ["log", query @ ..] => match cli::LogQuery::parse(query, jiff::Timestamp::now()).and_then(|query| cli::log(&query)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("{error}");
+                eprintln!("{}", named(&error));
                 ExitCode::FAILURE
             }
         },
@@ -68,14 +74,14 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(error) => {
-                    eprintln!("{error}");
+                    eprintln!("{}", named(&error));
                     ExitCode::FAILURE
                 }
             }
         }
         ["watchdog"] => watchdog::run(),
         unknown => {
-            eprintln!("{}", cli::unknown_command(unknown));
+            eprintln!("{}", named(&cli::unknown_command(unknown)));
             ExitCode::FAILURE
         }
     }

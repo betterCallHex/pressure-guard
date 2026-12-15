@@ -25,21 +25,50 @@ fn follow_prints_lines_written_after_it_started_even_across_a_rollover() {
     let journal = directory.join("pressure-guard.jsonl");
     let entry = |minute: u32| format!("{{\"time\":\"2026-12-15T14:{minute:02}:00.000+01:00\",\"event\":\"woken\",\"message\":\"woken {minute}\"}}\n");
     std::fs::write(&journal, entry(0)).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pressure-guard"))
-        .args(["log", "--follow", "--brief", "--file", journal.to_str().unwrap()])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut out = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
-    assert_eq!(out.next().unwrap().unwrap(), "14:00:00 woken: woken 0");
+    struct Follower(std::process::Child);
+    impl Drop for Follower {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut follower = Follower(
+        Command::new(env!("CARGO_BIN_EXE_pressure-guard"))
+            .args(["log", "--follow", "--brief", "--file", journal.to_str().unwrap()])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (lines, received) = std::sync::mpsc::channel();
+    let stdout = follower.0.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = lines.send(line);
+        }
+    });
+    let next = || received.recv_timeout(std::time::Duration::from_secs(10)).expect("no line within 10 s");
+    assert_eq!(next(), "14:00:00 woken: woken 0");
     std::fs::OpenOptions::new().append(true).open(&journal).unwrap().write_all(entry(1).as_bytes()).unwrap();
-    assert_eq!(out.next().unwrap().unwrap(), "14:01:00 woken: woken 1");
+    assert_eq!(next(), "14:01:00 woken: woken 1");
     std::fs::rename(&journal, directory.join("pressure-guard.jsonl.1")).unwrap();
     std::fs::write(&journal, entry(2)).unwrap();
-    assert_eq!(out.next().unwrap().unwrap(), "14:02:00 woken: woken 2");
-    child.kill().unwrap();
-    child.wait().unwrap();
+    assert_eq!(next(), "14:02:00 woken: woken 2");
+    drop(follower);
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn called_by_its_short_name_it_speaks_that_name() {
+    let directory = std::env::temp_dir().join(format!("pressure-guard-pgd-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let pgd = directory.join("pgd");
+    let _ = std::fs::remove_file(&pgd);
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_pressure-guard"), &pgd).unwrap();
+    let typo = Command::new(&pgd).arg("stauts").output().unwrap();
+    let help = Command::new(&pgd).output().unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert!(String::from_utf8(typo.stderr).unwrap().contains("Did you mean `pgd status`?"));
+    assert!(String::from_utf8(help.stdout).unwrap().starts_with("usage: pgd <command>"));
 }
 
 #[test]
