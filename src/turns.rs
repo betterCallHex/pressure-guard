@@ -30,6 +30,7 @@ struct JobRecord {
     name: String,
     held: Duration,
     peak_footprint_bytes: u64,
+    ended_while_held: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +91,7 @@ impl Turns {
             return;
         };
         let now = Instant::now();
+        let ended = self.ended_while_held();
         let jobs = Jobs {
             alive: work.everything.iter().copied().collect(),
             heavy: heavy_busy_jobs(work, &activity.active, &self.held, probe, config),
@@ -100,6 +102,9 @@ impl Turns {
         let after = next_rota(before.clone(), &jobs, memory, turn, now);
         let queue = after.as_ref().map_or(&[][..], |rota| &rota.queue);
         self.ledger.record(queue, &self.held, now, system::process_name, |pid| probe.memory_footprint(pid));
+        for pid in ended {
+            announce_ended(pid, self.ledger.mark_ended(pid));
+        }
         announce(before.as_ref(), after.as_ref(), snapshot, probe, turn, now, &self.ledger);
         self.hold_only(after.as_ref().map(|rota| rota.waiting().iter().copied().collect()).unwrap_or_default());
         if after.is_none() {
@@ -124,6 +129,10 @@ impl Turns {
 
     pub fn scan_interval(&self) -> Option<Duration> {
         (self.short || self.rota.is_some()).then_some(SCAN_INTERVAL)
+    }
+
+    fn ended_while_held(&self) -> Vec<u32> {
+        self.held.iter().copied().filter(|pid| !system::is_alive(*pid)).collect()
     }
 
     fn hold_only(&mut self, waiting: BTreeSet<u32>) {
@@ -155,12 +164,19 @@ impl Ledger {
                 name: name(pid),
                 held: Duration::ZERO,
                 peak_footprint_bytes: 0,
+                ended_while_held: false,
             });
             job.peak_footprint_bytes = job.peak_footprint_bytes.max(footprint(pid).unwrap_or(0));
             if held.contains(&pid) {
                 job.held += since_last;
             }
         }
+    }
+
+    fn mark_ended(&mut self, pid: u32) -> Option<&JobRecord> {
+        let job = self.jobs.get_mut(&pid)?;
+        job.ended_while_held = true;
+        Some(job)
     }
 
     fn longest_held_first(&self) -> Vec<(u32, &JobRecord)> {
@@ -370,6 +386,25 @@ fn announce(
     }
 }
 
+fn announce_ended(pid: u32, job: Option<&JobRecord>) {
+    let name = job.map_or_else(|| "an agent job".to_string(), |job| job.name.clone());
+    let held = job.map_or(Duration::ZERO, |job| job.held);
+    log(
+        "turn_job_ended",
+        &format!(
+            "{name} ({pid}) ended while it waited its turn, after {} held: a held job cannot run, so something else \
+             ended it, such as a timeout in whatever started it",
+            friendly_duration(held),
+        ),
+        json!({
+            "pid": pid,
+            "name": name,
+            "held_seconds": held.as_secs(),
+            "peak_footprint_mb": job.map(|job| job.peak_footprint_bytes >> 20),
+        }),
+    );
+}
+
 fn describe_jobs(pids: &[u32], probe: &Probe) -> Vec<Value> {
     pids.iter()
         .map(|pid| {
@@ -405,6 +440,7 @@ fn describe_ledger(ledger: &Ledger) -> Vec<Value> {
                 "name": job.name,
                 "held_seconds": job.held.as_secs(),
                 "peak_footprint_mb": job.peak_footprint_bytes >> 20,
+                "ended_while_held": job.ended_while_held,
             })
         })
         .collect()
@@ -667,6 +703,34 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!((while_waiting, after), (true, (false, true)));
+    }
+
+    #[test]
+    fn a_held_job_something_else_ends_is_told_apart_from_one_still_waiting() {
+        let mut ended = std::process::Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        let mut waiting = std::process::Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        let mut turns = Turns::new(false);
+        turns.hold_only(BTreeSet::from([ended.id(), waiting.id()]));
+        ended.kill().unwrap();
+        ended.wait().unwrap();
+        let verdict = turns.ended_while_held();
+        turns.stop();
+        waiting.kill().unwrap();
+        waiting.wait().unwrap();
+        assert_eq!(verdict, vec![ended.id()]);
+    }
+
+    #[test]
+    fn the_ledger_marks_a_job_that_ended_while_it_waited() {
+        let start = Instant::now();
+        let mut ledger = Ledger::default();
+        let name = |pid: u32| format!("job {pid}");
+        ledger.record(&[1, 2], &BTreeSet::from([2]), start, name, |_| Some(300 << 20));
+        ledger.record(&[1], &BTreeSet::from([2]), start + Duration::from_secs(28), name, |_| None);
+        let job = ledger.mark_ended(2).cloned();
+        assert_eq!(job.map(|job| (job.held.as_secs(), job.ended_while_held)), Some((28, true)));
+        let summary: Vec<bool> = describe_ledger(&ledger).iter().map(|job| job["ended_while_held"] == true).collect();
+        assert_eq!(summary, [true, false]);
     }
 
     #[test]
