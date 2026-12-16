@@ -106,6 +106,33 @@ fn log_reads_both_files_of_a_rollover_oldest_first_and_keeps_only_the_matching_l
 }
 
 #[test]
+fn log_answers_a_question_in_one_command_and_names_what_it_could_not_find() {
+    let directory = std::env::temp_dir().join(format!("pressure-guard-query-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let journal = directory.join("pressure-guard.jsonl");
+    let sample = |minute: u32, page_ins: u32| {
+        format!("{{\"time\":\"2026-12-15T14:{minute:02}:00.000+01:00\",\"event\":\"sample\",\"user_wait\":{{\"app_page_ins_per_second\":{page_ins}}}}}\n")
+    };
+    let turns = "{\"time\":\"2026-12-15T14:04:00.000+01:00\",\"event\":\"turns_started\"}\n".to_string();
+    std::fs::write(&journal, [sample(1, 900), sample(2, 40), sample(3, 1200), turns].concat()).unwrap();
+    let file = journal.to_str().unwrap();
+    let first = pressure_guard(&["log", "--file", file, "--event", "sample,turns_started", "--limit", "1"]);
+    assert_eq!(String::from_utf8(first.stderr).unwrap(), "", "a limit stops reading early, so it cannot say what the window lacks");
+    let top = pressure_guard(&[
+        "log", "--file", file, "--where", "user_wait.app_page_ins_per_second>500", "--sort", "-user_wait.app_page_ins_per_second",
+        "--limit", "1", "--fields", "time,user_wait.app_page_ins_per_second",
+    ]);
+    let typo = pressure_guard(&["log", "--file", file, "--event", "smaple", "--fields", "user_wait.app_page_in_per_second"]);
+    let refused = pressure_guard(&["summary", "--file", file, "--where", "scan_ms>1"]);
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert_eq!(String::from_utf8(top.stdout).unwrap(), "time\tuser_wait.app_page_ins_per_second\n2026-12-15 14:03:00\t1200\n");
+    let warning = String::from_utf8(typo.stderr).unwrap();
+    assert!(typo.status.success());
+    assert!(warning.contains("no `smaple` line in that window. Did you mean `sample`?"), "{warning}");
+    assert!(!refused.status.success());
+}
+
+#[test]
 fn version_prints_the_package_version() {
     for flag in ["--version", "-V"] {
         let output = pressure_guard(&[flag]);

@@ -1,8 +1,10 @@
 use crate::config::Config;
 use crate::journal::{self, head};
+use crate::query::{Filter, Format, Group, Path, Reader, Shape, Sort, Unresolved};
 use crate::system;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 pub const HELP: &str = "\
@@ -17,7 +19,20 @@ usage: pressure-guard <command>
       --until T    before T, in the same forms
       --event E    only these events, comma-separated, such as sample or turns_started,turns_ended
       --file F     read F instead of the installed guard's log
+      --where C    only lines meeting C: a field, then = != > >= < <= or ~ (contains, any case), then a value,
+                   such as user_wait.app_page_ins_per_second>500 or memory.pressure!=normal;
+                   join conditions with \" or \" inside one --where; repeat --where to need them all.
+                   A missing field is null; an array compares as its length (waiting_their_turn>0)
+      --each A     one row per element of the array A, such as jobs on turns_ended; A.name then
+                   names the element's field, and lines without the array drop out
+      --fields F   one tab-separated row of these fields per line under a header, such as
+                   time,memory.free_percent,user_wait.wake_up_lateness.max_ms; nested fields print as JSON
       --brief      one short line per entry: a sample's signals, another event's message
+      --sort F     order by F, highest first as -F; lines without F come last
+      --limit N    only the first N lines (or groups), after --sort
+      --stats F    n, min, mean, p50, p95 and max of each field in F, comma-separated
+      --group-by G lines per value of G, most first; G:W puts numbers in buckets W wide, in order;
+                   with --stats, the stats per group
       --follow     keep printing new lines as the guard writes them, across rollovers
   summary        a window's review in seven lines: memory, turns, heat, user wait, the guard's own cost
                  takes --since, --until and --file as log does; the whole log without them
@@ -28,7 +43,9 @@ Installed under two names: pgd is the short one.
 Fields and recipes for the JSON log: docs/agents/logs.md";
 
 const COMMANDS: [&str; 9] = ["run", "--dry-run", "status", "agents", "log", "summary", "--version", "--help", "help"];
-const LOG_FLAGS: [&str; 6] = ["--since", "--until", "--event", "--file", "--brief", "--follow"];
+const LOG_FLAGS: [&str; 13] = [
+    "--since", "--until", "--event", "--file", "--where", "--each", "--fields", "--brief", "--sort", "--limit", "--stats", "--group-by", "--follow",
+];
 
 pub fn unknown_command(arguments: &[&str]) -> String {
     let first = arguments.first().copied().unwrap_or_default();
@@ -74,14 +91,14 @@ pub struct LogQuery {
     until: Option<String>,
     events: Vec<String>,
     file: Option<PathBuf>,
-    brief: bool,
     follow: bool,
+    shape: Shape,
 }
 
 impl LogQuery {
     pub fn parse_summary(arguments: &[&str], now: Timestamp) -> Result<LogQuery, String> {
         let query = LogQuery::parse(arguments, now)?;
-        if query.brief || query.follow || !query.events.is_empty() {
+        if query.follow || !query.events.is_empty() || query.shape != Shape::default() {
             return Err(format!("summary takes --since, --until and --file only.\n{SEE_HELP}"));
         }
         Ok(query)
@@ -97,7 +114,14 @@ impl LogQuery {
                 "--until" => query.until = Some(bound(value()?, now)?),
                 "--event" => query.events.extend(value()?.split(',').map(String::from)),
                 "--file" => query.file = Some(PathBuf::from(value()?)),
-                "--brief" => query.brief = true,
+                "--where" => query.shape.filters.push(Filter::parse(value()?)?),
+                "--each" => query.shape.each = Some(Path::parse(value()?)?),
+                "--fields" => query.shape.choose(Format::Table(Path::list(value()?)?))?,
+                "--brief" => query.shape.choose(Format::Brief)?,
+                "--sort" => query.shape.sort = Some(Sort::parse(value()?)?),
+                "--limit" => query.shape.limit = Some(limit(value()?)?),
+                "--stats" => query.shape.stats.extend(Path::list(value()?)?),
+                "--group-by" => query.shape.group = Some(Group::parse(value()?)?),
                 "--follow" => query.follow = true,
                 other => {
                     let candidates: Vec<(&str, String)> = LOG_FLAGS.iter().map(|flag| (*flag, format!("log {flag}"))).collect();
@@ -105,6 +129,7 @@ impl LogQuery {
                 }
             }
         }
+        query.shape.check(query.follow)?;
         Ok(query)
     }
 
@@ -114,13 +139,20 @@ impl LogQuery {
     }
 
     fn keeps(&self, line: &str) -> bool {
-        let Some(entry) = head(line) else {
-            return false;
-        };
-        self.since.as_deref().is_none_or(|since| entry.time >= since)
-            && self.until.as_deref().is_none_or(|until| entry.time < until)
-            && (self.events.is_empty() || self.events.iter().any(|event| event == entry.event))
+        head(line).is_some_and(|entry| self.within(entry.time) && self.wants(entry.event))
     }
+
+    fn within(&self, time: &str) -> bool {
+        self.since.as_deref().is_none_or(|since| time >= since) && self.until.as_deref().is_none_or(|until| time < until)
+    }
+
+    fn wants(&self, event: &str) -> bool {
+        self.events.is_empty() || self.events.iter().any(|wanted| wanted == event)
+    }
+}
+
+fn limit(text: &str) -> Result<usize, String> {
+    text.parse().ok().filter(|limit| *limit > 0).ok_or(format!("--limit takes a whole number above 0, not {text}"))
 }
 
 fn bound(text: &str, now: Timestamp) -> Result<String, String> {
@@ -149,19 +181,49 @@ fn relative(text: &str) -> Option<SignedDuration> {
     Some(SignedDuration::from_secs(count.checked_mul(unit)?))
 }
 
-pub fn log(query: &LogQuery) -> Result<(), String> {
-    use std::io::Write;
+pub fn log(query: &LogQuery) -> Result<Vec<String>, String> {
     let journal = query.journal()?;
-    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let failed = |error: std::io::Error| format!("{}: {error}", journal.display());
+    let mut reader = Reader::new(&query.shape, std::io::BufWriter::new(std::io::stdout().lock())).map_err(failed)?;
+    let mut events = BTreeSet::new();
+    let mut read_to_the_end = true;
     let emit = |line: &str| {
-        if !query.keeps(line) {
+        let Some(entry) = head(line).filter(|entry| query.within(entry.time)) else {
+            return true;
+        };
+        if !events.contains(entry.event) {
+            events.insert(entry.event.to_string());
+        }
+        if !query.wants(entry.event) {
             return true;
         }
-        let shown = if query.brief { crate::review::brief(line) } else { Some(line.to_string()) };
-        let written = shown.is_none_or(|shown| writeln!(out, "{shown}").is_ok());
-        written && (!query.follow || out.flush().is_ok())
+        read_to_the_end = reader.take(line) && (!query.follow || reader.flush());
+        read_to_the_end
     };
-    journal::stream(&journal, query.follow, emit).map_err(|error| format!("{}: {error}", journal.display()))
+    journal::stream(&journal, query.follow, emit).map_err(failed)?;
+    let unresolved = reader.finish().map_err(failed)?;
+    Ok(if read_to_the_end { absences(query, &events, &unresolved) } else { Vec::new() })
+}
+
+fn absences(query: &LogQuery, events: &BTreeSet<String>, unresolved: &Unresolved) -> Vec<String> {
+    if events.is_empty() {
+        return vec!["pressure-guard log: no lines in that window.".to_string()];
+    }
+    let missing_events = query.events.iter().filter(|event| !events.contains(*event)).map(|event| {
+        format!("pressure-guard log: no `{event}` line in that window.{}", closest(event, events.iter()))
+    });
+    let missing_fields = unresolved.fields.iter().map(|field| {
+        format!("pressure-guard log: no line in that window has the field `{field}`.{}", closest(field, unresolved.known.iter()))
+    });
+    missing_events.chain(missing_fields).collect()
+}
+
+fn closest<'a>(word: &str, known: impl Iterator<Item = &'a String>) -> String {
+    known
+        .map(|name| (distance(word, name), name))
+        .min_by_key(|(distance, _)| *distance)
+        .filter(|(distance, _)| *distance <= 3)
+        .map_or_else(String::new, |(_, name)| format!(" Did you mean `{name}`?"))
 }
 
 pub fn summary(query: &LogQuery) -> Result<String, String> {
