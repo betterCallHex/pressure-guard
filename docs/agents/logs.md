@@ -5,7 +5,17 @@ pressure-guard writes two logs side by side:
 - `pressure-guard.log`: one sentence per change, written for the user.
 - `pressure-guard.jsonl`: the same events as JSON, plus a `sample` on every scan. Written for agents: query it, don't read it top to bottom.
 
-Under Homebrew both live in `/opt/homebrew/var/log/`. From `./install.sh` they live in `~/Library/Logs/`. The JSON log sits beside whatever file launchd sends stdout to. When stdout is a terminal (a `--dry-run` by hand) there is no JSON log; redirect stdout to a file to get one. The JSON log rolls over to `pressure-guard.jsonl.1` at 64 MB. `pgd log` finds the installed log, reads both files oldest first, and keeps the lines in a window (`--since`, `--until`: `10m`, `2h`, `1d` ago, or a local time such as `2026-12-15T14:05`) and of the events named (`--event sample,turns_started`); `--file` reads a copied or dry-run log instead. Pipe it into `jq` for the fields, or add `--brief` for one short line per entry (a sample's signals, another event's message), the cheapest way to read a window. `--follow` keeps printing lines as they are written, across rollovers: run it under a monitor to watch a change take effect. `pgd summary --since 1d` reviews a window in seven lines (time shares weigh each reading by the gap to the next, capped at a minute, so sleep and restarts do not count); start a review there and drill into the moments it names.
+Under Homebrew both live in `/opt/homebrew/var/log/`. From `./install.sh` they live in `~/Library/Logs/`. The JSON log sits beside whatever file launchd sends stdout to. When stdout is a terminal (a `--dry-run` by hand) there is no JSON log; redirect stdout to a file to get one. The JSON log rolls over to `pressure-guard.jsonl.1` at 64 MB. `pgd log` finds the installed log, reads both files oldest first, and keeps the lines in a window (`--since`, `--until`: `10m`, `2h`, `1d` ago, or a local time such as `2026-12-15T14:05`) and of the events named (`--event sample,turns_started`); `--file` reads a copied or dry-run log instead. `--follow` keeps printing lines as they are written, across rollovers: run it under a monitor to watch a change take effect. `pgd summary --since 1d` reviews a window in seven lines (time shares weigh each reading by the gap to the next, capped at a minute, so sleep and restarts do not count); start a review there and drill into the moments it names.
+
+A whole day is about 5 MB of JSON, too much to read. Ask `pgd log` the question instead, so only the answer comes back:
+
+- `--where 'FIELD OP VALUE'` keeps the lines that match. `OP` is `=`, `!=`, `>`, `>=`, `<`, `<=`, or `~` for contains (any case, matching against the value's text, arrays and objects included). Join conditions with ` or ` inside one `--where`, and repeat `--where` when every condition must hold. A number is compared only with numbers, and text with text, so `time>=2026-12-15T14:05` works. A missing field reads as `null` (`memory.thrashing!=true` keeps lines that lack it). An array compares as its length (`agent_work.waiting_their_turn>0`), or as its JSON with `=` (`!=[]`).
+- `--fields a,b.c` prints one tab-separated row per line, with a header. `time` shrinks to `2026-12-15 14:05:10`, which `--since` accepts back, and nested values print as compact JSON. `--brief` prints one short line per entry instead: a sample's signals, or another event's message.
+- `--sort F` puts the smallest first; `--sort -F` puts the biggest first. Lines without `F` come last. `--limit N` keeps the first `N`, sorted or in time order.
+- `--stats a,b` prints `n`, min, mean, p50, p95 and max per field, one reading per line, not weighted by time. `--group-by F` counts lines per value of `F`, most first. `F:W` puts numbers into buckets `W` wide, listed in bucket order. With `--stats`, it gives the stats per group.
+- `--each jobs` turns every element of an array into its own row, so `jobs.name` names a field of the element. Lines without the array drop out. Use it for `turns_ended.jobs`, `turns_*.running` and `waiting`, `busiest_processes`, `user_wait.paging_apps` and `memory_user.programs`.
+
+A field or event that no line in the window has gets named on stderr, with the closest one that does exist. To see an event's fields, print one: `pgd log --event turns_ended --limit 1`.
 
 Each line is one object with `time` (RFC 3339, local offset, milliseconds) and `event`. Every event that also reaches the readable log carries its sentence as `message`. `sample` has no `message`.
 
@@ -81,14 +91,24 @@ In a dry run, slowing a macOS service also says so in its `message` (`[dry run] 
 Did the user wait today, and when:
 
 ```sh
-pgd log --since 1d --event sample | jq -c 'select(.user_wait.wake_up_lateness.over_100_ms > 0 or .user_wait.app_page_ins_per_second > 500)
-  | {time, away: .user_wait.seconds_since_input, lag: .user_wait.wake_up_lateness, page_ins: .user_wait.app_page_ins_per_second, apps: .user_wait.paging_apps, memory}'
+pgd log --since 1d --event sample --where 'user_wait.wake_up_lateness.over_100_ms>0 or user_wait.app_page_ins_per_second>500' \
+  --fields time,user_wait.seconds_since_input,user_wait.app_page_ins_per_second,memory.swapped.in_mb_per_second,user_wait.wake_up_lateness.max_ms,user_wait.paging_apps \
+  --sort -user_wait.app_page_ins_per_second --limit 20
 ```
+
+Page-ins can also be file reads. The swap-ins and wake-up lateness in the same row tell which they were.
 
 Which jobs waited longest for a turn, and how big they grew:
 
 ```sh
-pgd log --event turns_ended | jq -c '{time, after_seconds, jobs: [.jobs[] | select(.held_seconds > 0)][:5]}'
+pgd log --since 1d --event turns_ended --each jobs --where 'jobs.held_seconds>0' --sort -jobs.held_seconds --limit 10 \
+  --fields time,jobs.name,jobs.held_seconds,jobs.peak_footprint_mb,jobs.ended_while_held
+```
+
+Which programs are held most often:
+
+```sh
+pgd log --since 1d --event turns_ended --each jobs --group-by jobs.name --limit 10
 ```
 
 What the guard was doing around a moment the user reports a freeze (here 14:07):
@@ -100,39 +120,45 @@ pgd log --since 2026-11-26T14:05 --until 2026-11-26T14:10
 Is `thrashing_megabytes_per_second` set right? Bucket user page-ins by repack rate; the threshold belongs where page-ins start to climb:
 
 ```sh
-pgd log --event sample | jq -r '[(.memory.repacked_mb_per_second/200|floor*200), .user_wait.app_page_ins_per_second] | @tsv' \
-  | sort -n | awk '{s[$1]+=$2; n[$1]++} END {for (k in s) print k" MB/s", n[k]" scans", s[k]/n[k]" page-ins/s"}' | sort -n
+pgd log --event sample --group-by memory.repacked_mb_per_second:200 --stats user_wait.app_page_ins_per_second
 ```
 
-Does taking turns help the user, not just the repack rate? Compare user wait in the minute before `turns_started` with the minutes after.
+What did thrashing readings look like:
 
 ```sh
-pgd log --event turns_started,turns_ended,sample | jq -c 'select(.event != "sample" or .agent_work.waiting_their_turn != [])
-  | {time, event, waiting: (.agent_work.waiting_their_turn // .waiting), lag: .user_wait.wake_up_lateness.max_ms, page_ins: .user_wait.app_page_ins_per_second}'
+pgd log --since 1d --event sample --where 'memory.thrashing=true' --stats memory.repacked_mb_per_second,memory.swapped.out_mb_per_second,memory.free_percent
+```
+
+Does taking turns help the user, not just the repack rate? User wait by the number of jobs held (`:1` lists the counts in order):
+
+```sh
+pgd log --since 1d --event sample --group-by agent_work.waiting_their_turn:1 --stats user_wait.wake_up_lateness.max_ms,user_wait.app_page_ins_per_second
+```
+
+Then compare the minute before a `turns_started` with the minutes after, giving `--since` the minute before its time and `--until` three minutes after: `--event sample,turns_started,turns_ended --fields time,event,agent_work.waiting_their_turn,user_wait.app_page_ins_per_second`.
+
+Which events fired, and how often:
+
+```sh
+pgd log --since 1d --group-by event
 ```
 
 Is pressure-guard itself light? `scan_ms` over the day:
 
 ```sh
-pgd log --since 1d --event sample | jq -s 'map(.scan_ms) | {scans: length, max: max, mean: (add/length)}'
+pgd log --since 1d --event sample --stats scan_ms
 ```
 
 When a scan is slow, compare its wall time with the stage timings:
 
 ```sh
-pgd log --event sample | jq -c 'select(.scan_ms>100) | {time, scan_ms, scan_stages_ms, probe_stages_ms, agent_work}'
-```
-
-Are app page-ins paired with swap-ins or wake-up lateness? Page-ins can also be file reads:
-
-```sh
-pgd log --event sample | jq -c 'select(.user_wait.app_page_ins_per_second>500) | {time, app_page_ins_per_second: .user_wait.app_page_ins_per_second, swap_in_mb_per_second: .memory.swapped.in_mb_per_second, wake_up_lateness: .user_wait.wake_up_lateness}'
+pgd log --event sample --where 'scan_ms>100' --sort -scan_ms --limit 10 --fields time,scan_ms,scan_stages_ms,probe_stages_ms,agent_work.processes
 ```
 
 Which projects hold memory when it runs out:
 
 ```sh
-pgd log --event memory_user | jq -c '{time, directory, gb: (.bytes/1073741824*10|round/10), programs}'
+pgd log --event memory_user --fields time,directory,bytes,programs
 ```
 
 Which processes count as agent work now, and in which mode: `pgd agents`. Whether the daemon runs, which version, and its latest reading: `pgd status`. `pgd` is `pressure-guard`'s short name; either works.

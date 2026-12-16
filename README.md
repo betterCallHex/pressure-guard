@@ -25,7 +25,8 @@ The command is `pressure-guard`, or `pgd` for short. `pgd` alone (or `pgd --help
 | `pgd status` | Is the guard running, which version and binary, since when? What did the latest scan read? What is slowed or held right now? Where are the logs and config? |
 | `pgd agents` | Which processes count as agent work, heaviest first, with nice level, mode (full speed, background or held) and how each was found |
 | `pgd summary --since 1d` | How a window went, in seven lines: memory, turns, heat, your wait, the guard's own cost |
-| `pgd log --since 1h --brief` | What happened, one short line per scan or event; `--event` picks events, `--follow` watches live, without `--brief` it prints JSON for `jq` |
+| `pgd log --since 1h --brief` | What happened, one short line per scan or event; `--event` picks events, `--follow` watches live, without `--brief` it prints JSON |
+| `pgd log --since 1d --where 'scan_ms>1000' --fields time,scan_ms` | One question in one command: `--where` filters, `--fields` prints a table, `--sort` and `--limit` take the top, `--stats` and `--group-by` aggregate, `--each` opens an array |
 | `pgd --dry-run` | What it would do on this Mac, without doing it |
 
 ```console

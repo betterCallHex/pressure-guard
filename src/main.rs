@@ -6,6 +6,7 @@ mod events;
 mod housekeeping;
 mod journal;
 mod policy;
+mod query;
 mod review;
 mod system;
 mod turns;
@@ -61,7 +62,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["log", query @ ..] => match cli::LogQuery::parse(query, jiff::Timestamp::now()).and_then(|query| cli::log(&query)) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(absences) => {
+                for absence in absences {
+                    eprintln!("{}", named(&absence));
+                }
+                ExitCode::SUCCESS
+            }
             Err(error) => {
                 eprintln!("{}", named(&error));
                 ExitCode::FAILURE
