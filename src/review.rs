@@ -98,6 +98,7 @@ pub struct Summary {
     turns: usize,
     longest_turn_wait: Peak,
     longest_waiter: String,
+    ended_while_held: usize,
     services_slowed: usize,
     failures: usize,
 }
@@ -126,6 +127,7 @@ impl Summary {
                     }
                 }
             }
+            "turn_job_ended" => self.ended_while_held += 1,
             "service_slowed" => self.services_slowed += 1,
             "action_failed" => self.failures += 1,
             _ => {}
@@ -188,7 +190,7 @@ impl Summary {
                 self.swap.show(" MB")
             ),
             format!(
-                "Agent work: in the background {}; jobs held for a turn {}; {} rotas started{}.",
+                "Agent work: in the background {}; jobs held for a turn {}; {} rotas started{}; {} held jobs ended before their turn.",
                 part(self.background),
                 part(self.held),
                 self.turns,
@@ -196,7 +198,8 @@ impl Summary {
                     String::new()
                 } else {
                     format!(", longest wait {} by {}", self.longest_turn_wait.show(" s"), self.longest_waiter)
-                }
+                },
+                self.ended_while_held
             ),
             format!("Heat: thermal above normal {}.", part(self.hot)),
             format!(
@@ -253,8 +256,10 @@ mod tests {
         summary.add(&sample("2026-12-15T14:00:00.000+01:00", false, &[], 5.0));
         summary.add(&sample("2026-12-15T14:01:00.000+01:00", true, &[7], 150.0));
         summary.add(&sample("2026-12-15T14:01:30.000+01:00", false, &[], 5.0));
+        summary.add(r#"{"time":"2026-12-15T14:01:50.000+01:00","event":"turn_job_ended","name":"node","held_seconds":4}"#);
         summary.add(r#"{"time":"2026-12-15T14:02:00.000+01:00","event":"turns_ended","jobs":[{"name":"tsc","held_seconds":25},{"name":"node","held_seconds":4}]}"#);
         let report = summary.report();
+        assert!(report.contains("; 1 held jobs ended before their turn."), "{report}");
         assert!(report.contains("3 scans over 2 min of samples"), "{report}");
         assert!(report.contains("thrashing 0.5 min (33%)"), "{report}");
         assert!(report.contains("longest wait 25 s at 2026-12-15 14:02:00 by tsc"), "{report}");
