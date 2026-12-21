@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 pub struct Enforcer {
     dry_run: bool,
+    state: PathBuf,
     throttled: BTreeMap<u32, Held>,
 }
 
@@ -23,7 +24,7 @@ struct Held {
 
 impl Enforcer {
     pub fn new(dry_run: bool) -> Enforcer {
-        Enforcer { dry_run, throttled: BTreeMap::new() }
+        Enforcer { dry_run, state: state_path(), throttled: BTreeMap::new() }
     }
 
     pub fn recover_from_previous_run(&self) {
@@ -46,6 +47,9 @@ impl Enforcer {
     }
 
     pub fn apply(&mut self, plan: &BTreeMap<u32, Throttle>) {
+        if plan.keys().eq(self.throttled.keys()) {
+            return;
+        }
         let released: Vec<u32> = self.throttled.keys().filter(|pid| !plan.contains_key(pid)).copied().collect();
         for pid in released {
             let Some(held) = self.throttled.remove(&pid) else { continue };
@@ -113,12 +117,11 @@ impl Enforcer {
             return;
         }
         if self.throttled.is_empty() {
-            let _ = std::fs::remove_file(state_path());
+            let _ = std::fs::remove_file(&self.state);
             return;
         }
-        let path = state_path();
-        let _ = path.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(path, encode(&self.throttled));
+        let _ = self.state.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(&self.state, encode(&self.throttled));
     }
 }
 
@@ -187,6 +190,7 @@ fn state_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::Reason;
 
     #[test]
     fn held_processes_survive_a_round_trip_through_the_state_file() {
@@ -196,6 +200,26 @@ mod tests {
         assert_eq!(decoded[&42].name, "media analysisd");
         assert_eq!(decoded[&42].why, "at 95% CPU, memory pressure elevated");
         assert_eq!(decoded[&42].since, since);
+    }
+
+    #[test]
+    fn the_state_file_is_written_only_when_a_service_is_slowed_or_released() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        let state = std::env::temp_dir().join(format!("pressure-guard-held-{}", std::process::id()));
+        let mut enforcer = Enforcer { state: state.clone(), ..Enforcer::new(false) };
+        let throttle = Throttle { name: "sleep".to_string(), cpu_percent: 95.0, reason: Reason::StillCooling };
+        let plan = BTreeMap::from([(child.id(), throttle)]);
+        enforcer.apply(&plan);
+        let written_when_slowed = state.exists();
+        std::fs::remove_file(&state).unwrap();
+        enforcer.apply(&plan);
+        let written_again = state.exists();
+        std::fs::write(&state, "stale").unwrap();
+        enforcer.apply(&BTreeMap::new());
+        let left_after_release = state.exists();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!((written_when_slowed, written_again, left_after_release), (true, false, false));
     }
 
     #[test]

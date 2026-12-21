@@ -4,31 +4,102 @@ use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::time::Duration;
 
 const ROTATE_AT_BYTES: u64 = 64 << 20;
 
 static DRY_RUN: AtomicBool = AtomicBool::new(false);
+static WRITER: OnceLock<Writer> = OnceLock::new();
 
 pub fn mark_dry_run() {
     DRY_RUN.store(true, Ordering::Relaxed);
 }
 
+pub fn write_on_its_own_thread() {
+    match Writer::start(Line::write) {
+        Ok(writer) => {
+            let _ = WRITER.set(writer);
+        }
+        Err(error) => eprintln!("could not start the log writer, so logging can delay a scan: {error}"),
+    }
+}
+
 pub fn log(event: &str, message: &str, fields: Value) {
-    let now = jiff::ZonedDateTime::now();
-    println!("{} {message}", now.strftime("%Y-%m-%d %H:%M:%S"));
-    write(&now, event, Some(message), fields);
+    write(event, Some(message), fields);
 }
 
 pub fn record(event: &str, fields: Value) {
-    write(&jiff::ZonedDateTime::now(), event, None, fields);
+    write(event, None, fields);
 }
 
-fn write(now: &jiff::ZonedDateTime, event: &str, message: Option<&str>, fields: Value) {
-    let Some(path) = journal_path() else {
-        return;
-    };
+fn write(event: &str, message: Option<&str>, fields: Value) {
+    let now = jiff::ZonedDateTime::now();
     let time = now.strftime("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string();
-    append(path, &entry(&time, event, message, DRY_RUN.load(Ordering::Relaxed), fields));
+    let line = Line {
+        readable: message.map(|message| format!("{} {message}", now.strftime("%Y-%m-%d %H:%M:%S"))),
+        json: entry(&time, event, message, DRY_RUN.load(Ordering::Relaxed), fields),
+    };
+    match WRITER.get() {
+        Some(writer) => writer.queue(line),
+        None => line.write(),
+    }
+}
+
+pub fn finish_writing(at_most: Duration) {
+    if let Some(writer) = WRITER.get() {
+        writer.finish(at_most);
+    }
+}
+
+struct Line {
+    readable: Option<String>,
+    json: String,
+}
+
+impl Line {
+    fn write(self) {
+        if let Some(readable) = self.readable {
+            println!("{readable}");
+        }
+        if let Some(path) = journal_path() {
+            append(path, &self.json);
+        }
+    }
+}
+
+enum Request {
+    Write(Line),
+    Finish(Sender<()>),
+}
+
+struct Writer {
+    requests: Sender<Request>,
+}
+
+impl Writer {
+    fn start(write: impl Fn(Line) + Send + 'static) -> std::io::Result<Writer> {
+        let (requests, waiting) = channel();
+        std::thread::Builder::new().name("log writer".to_string()).spawn(move || {
+            for request in waiting {
+                match request {
+                    Request::Write(line) => write(line),
+                    Request::Finish(done) => drop(done),
+                }
+            }
+        })?;
+        Ok(Writer { requests })
+    }
+
+    fn queue(&self, line: Line) {
+        let _ = self.requests.send(Request::Write(line));
+    }
+
+    fn finish(&self, at_most: Duration) {
+        let (done, finished) = channel();
+        let _ = self.requests.send(Request::Finish(done));
+        let _ = finished.recv_timeout(at_most);
+    }
 }
 
 pub fn journal_path() -> Option<&'static Path> {
@@ -166,6 +237,25 @@ mod tests {
         let line = entry("2026-11-26T09:36:08.887+01:00", "turns_started", Some("memory is short"), true, json!({}));
         let parsed: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(parsed["dry_run"], true);
+    }
+
+    #[test]
+    fn a_stalled_disk_holds_up_the_writer_and_never_the_scan_that_logs() {
+        let (written, on_disk) = channel();
+        let stall = Duration::from_millis(100);
+        let writer = Writer::start(move |line| {
+            std::thread::sleep(stall);
+            written.send(line.json).unwrap();
+        })
+        .unwrap();
+        let started = std::time::Instant::now();
+        for json in ["first", "second", "third"] {
+            writer.queue(Line { readable: None, json: json.to_string() });
+        }
+        let queued_in = started.elapsed();
+        writer.finish(Duration::from_secs(10));
+        assert!(queued_in < stall, "{queued_in:?}");
+        assert_eq!(on_disk.try_iter().collect::<Vec<_>>(), ["first", "second", "third"]);
     }
 
     #[test]

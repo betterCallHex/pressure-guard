@@ -1,6 +1,6 @@
 use crate::config::Config;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
-use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
+use objc2_foundation::{ns_string, NSBundle, NSNumber, NSProcessInfo, NSProcessInfoThermalState, NSString};
 use crate::user_wait::PagingApp;
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -995,11 +995,22 @@ fn label(pid: u32, path: &Path) -> String {
 
 fn agent_program(pid: u32, path: &Path, config: &Config) -> Option<String> {
     let name = label(pid, path);
-    (!is_app(path) && config.is_agent_program(&name)).then_some(name)
+    (config.is_agent_program(&name) && !is_app(path)).then_some(name)
 }
 
-fn is_app(path: &Path) -> bool {
-    path.parent().is_some_and(|folder| folder.ends_with("Contents/MacOS"))
+fn is_app(executable: &Path) -> bool {
+    executable
+        .parent()
+        .filter(|folder| folder.ends_with("Contents/MacOS"))
+        .and_then(|folder| folder.ancestors().nth(2))
+        .is_some_and(|bundle| !declares_no_interface(bundle))
+}
+
+fn declares_no_interface(bundle: &Path) -> bool {
+    NSBundle::bundleWithPath(&NSString::from_str(&bundle.to_string_lossy()))
+        .and_then(|bundle| bundle.objectForInfoDictionaryKey(ns_string!("LSBackgroundOnly")))
+        .and_then(|declared| declared.downcast::<NSNumber>().ok())
+        .is_some_and(|declared| declared.boolValue())
 }
 
 fn working_directory(pid: u32) -> Option<PathBuf> {
@@ -1237,6 +1248,26 @@ mod tests {
         assert_eq!(agent("/Users/me/.local/share/claude/versions/2.1.332").as_deref(), Some("claude"));
         assert_eq!(agent("/Users/me/Library/Application Support/Claude/claude-code-vm/2.1.330/claude").as_deref(), Some("claude"));
         assert_eq!(agent("/opt/homebrew/bin/codex").as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn a_command_line_agent_shipped_as_a_bundle_with_no_interface_is_an_agent() {
+        let folder = std::env::temp_dir().join(format!("pressure-guard-bundles-{}", std::process::id()));
+        let executable_in = |bundle: &str, declares: &str| {
+            let contents = folder.join(bundle).join("Contents");
+            std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+            let plist = format!("<plist version=\"1.0\"><dict><key>CFBundleName</key><string>x</string>{declares}</dict></plist>");
+            std::fs::write(contents.join("Info.plist"), plist).unwrap();
+            contents.join("MacOS/claude")
+        };
+        let command_line = executable_in("versions/claude.app", "<key>LSBackgroundOnly</key><true/>");
+        let desktop = executable_in("Applications/claude.app", "");
+        let agent = |path: &Path| agent_program(0, path, &Config::default());
+        let installed = [agent(&command_line), agent(&desktop)];
+        std::fs::remove_dir_all(&folder).unwrap();
+        let after_an_update_deletes_it = agent(&command_line);
+        assert_eq!(installed, [Some("claude".to_string()), None]);
+        assert_eq!(after_an_update_deletes_it.as_deref(), Some("claude"));
     }
 
     #[test]
