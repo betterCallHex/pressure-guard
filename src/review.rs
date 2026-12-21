@@ -2,6 +2,7 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 const LONGEST_GAP_SECONDS: f64 = 60.0;
+const LONGEST_SCAN_INTERVAL_SECONDS: u64 = 30;
 
 pub fn brief(line: &str) -> Option<String> {
     let mut entry: Value = serde_json::from_str(line).ok()?;
@@ -139,8 +140,10 @@ impl Summary {
         let memory = &sample["memory"];
         let wait = &sample["user_wait"];
         self.lowest_free = memory["free_percent"].as_i64().map(|free| self.lowest_free.map_or(free, |low| low.min(free)));
-        self.lag.offer(wait["wake_up_lateness"]["max_ms"].as_f64(), time);
-        self.page_ins.offer(wait["app_page_ins_per_second"].as_f64(), time);
+        if user_is_at_the_mac(wait) {
+            self.lag.offer(wait["wake_up_lateness"]["max_ms"].as_f64(), time);
+            self.page_ins.offer(wait["app_page_ins_per_second"].as_f64(), time);
+        }
         self.swap.offer(memory["swap_used_mb"].as_f64(), time);
         let scan = sample["scan_ms"].as_f64();
         self.scan.offer(scan, time);
@@ -157,6 +160,8 @@ impl Summary {
     fn weigh(&mut self, sample: &Value, minutes: f64) {
         let memory = &sample["memory"];
         let work = &sample["agent_work"];
+        let wait = &sample["user_wait"];
+        let lagged = wait["wake_up_lateness"]["over_100_ms"].as_u64().unwrap_or_default() > 0;
         let share = |condition: bool| if condition { minutes } else { 0.0 };
         self.minutes += minutes;
         self.thrashing += share(memory["thrashing"] == true);
@@ -164,7 +169,7 @@ impl Summary {
         self.hot += share(sample["thermal"] != "normal");
         self.background += share(work["in_background"].as_u64().unwrap_or_default() > 0);
         self.held += share(work["waiting_their_turn"].as_array().is_some_and(|held| !held.is_empty()));
-        self.lag_felt += share(sample["user_wait"]["wake_up_lateness"]["over_100_ms"].as_u64().unwrap_or_default() > 0);
+        self.lag_felt += share(lagged && user_is_at_the_mac(wait));
     }
 
     pub fn report(&self) -> String {
@@ -203,7 +208,7 @@ impl Summary {
             ),
             format!("Heat: thermal above normal {}.", part(self.hot)),
             format!(
-                "User wait: lag over 100 ms {}; worst lag {}; worst app page-ins {}.",
+                "User wait, while at the Mac: lag over 100 ms {}; worst lag {}; worst app page-ins {}.",
                 part(self.lag_felt),
                 self.lag.show(" ms"),
                 self.page_ins.show("/s")
@@ -218,6 +223,10 @@ impl Summary {
         ];
         lines.join("\n")
     }
+}
+
+fn user_is_at_the_mac(wait: &Value) -> bool {
+    wait["seconds_since_input"].as_u64().is_none_or(|seconds| seconds <= LONGEST_SCAN_INTERVAL_SECONDS)
 }
 
 #[cfg(test)]
@@ -248,6 +257,17 @@ mod tests {
     fn a_brief_event_is_its_message() {
         let line = brief(r#"{"time":"2026-12-15T09:40:16.655+01:00","event":"turns_ended","message":"memory has room again","after_seconds":19}"#);
         assert_eq!(line.unwrap(), "09:40:16 turns_ended: memory has room again");
+    }
+
+    #[test]
+    fn a_summary_counts_a_wait_only_while_the_user_is_at_the_mac() {
+        let present = "\"seconds_since_input\":3";
+        let away = "\"seconds_since_input\":143";
+        let mut summary = Summary::default();
+        summary.add(&sample("2026-12-15T14:00:00.000+01:00", false, &[], 150.0).replace(present, away));
+        summary.add(&sample("2026-12-15T14:00:30.000+01:00", false, &[], 5.0));
+        let report = summary.report();
+        assert!(report.contains("lag over 100 ms 0.0 min (0%); worst lag 5 ms"), "{report}");
     }
 
     #[test]

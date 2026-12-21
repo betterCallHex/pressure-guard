@@ -5,7 +5,7 @@ pressure-guard writes two logs side by side:
 - `pressure-guard.log`: one sentence per change, written for the user.
 - `pressure-guard.jsonl`: the same events as JSON, plus a `sample` on every scan. Written for agents: query it, don't read it top to bottom.
 
-Under Homebrew both live in `/opt/homebrew/var/log/`. From `./install.sh` they live in `~/Library/Logs/`. The JSON log sits beside whatever file launchd sends stdout to. When stdout is a terminal (a `--dry-run` by hand) there is no JSON log; redirect stdout to a file to get one. The JSON log rolls over to `pressure-guard.jsonl.1` at 64 MB. `pgd log` finds the installed log, reads both files oldest first, and keeps the lines in a window (`--since`, `--until`: `10m`, `2h`, `1d` ago, or a local time such as `2026-12-15T14:05`) and of the events named (`--event sample,turns_started`); `--file` reads a copied or dry-run log instead. `--follow` keeps printing lines as they are written, across rollovers: run it under a monitor to watch a change take effect. `pgd summary --since 1d` reviews a window in seven lines (time shares weigh each reading by the gap to the next, capped at a minute, so sleep and restarts do not count); start a review there and drill into the moments it names.
+Under Homebrew both live in `/opt/homebrew/var/log/`. From `./install.sh` they live in `~/Library/Logs/`. The JSON log sits beside whatever file launchd sends stdout to. When stdout is a terminal (a `--dry-run` by hand) there is no JSON log; redirect stdout to a file to get one. The JSON log rolls over to `pressure-guard.jsonl.1` at 64 MB. `pgd log` finds the installed log, reads both files oldest first, and keeps the lines in a window (`--since`, `--until`: `10m`, `2h`, `1d` ago, or a local time such as `2026-12-15T14:05`) and of the events named (`--event sample,turns_started`); `--file` reads a copied or dry-run log instead. `--follow` keeps printing lines as they are written, across rollovers: run it under a monitor to watch a change take effect. `pgd summary --since 1d` reviews a window in seven lines (time shares weigh each reading by the gap to the next, capped at a minute, so sleep and restarts do not count; the user's wait counts only readings with input in their last 30 s, since an idle Mac wakes threads late to save power); start a review there and drill into the moments it names.
 
 A whole day is about 5 MB of JSON, too much to read. Ask `pgd log` the question instead, so only the answer comes back:
 
@@ -29,7 +29,7 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 |---|---|
 | `trigger` | `timer`, or what woke the scan (`a memory pressure change`, `a thermal state change`, `memory starting to thrash`) |
 | `scan_ms` | wall time the scan took; the "stays light" budget |
-| `scan_stages_ms` | wall time in preflight, the probe, condition logging, policy, enforcement, agent inventory, turns, housekeeping, reschedule and user-wait stages |
+| `scan_stages_ms` | wall time in preflight, the probe, condition logging, policy, agent inventory, turns, housekeeping, enforcement, reschedule and user-wait stages, in the order they run. Disk writes of the log happen on their own thread and are in no stage |
 | `probe_stages_ms` | probe time split into process table, app discovery, resource usage, process descriptions and system counters |
 | `next_scan_seconds` | interval chosen after this scan |
 | `memory.pressure` | `normal`, `elevated` or `critical`, as pressure-guard sees it (kernel level, early free %, or thrashing) |
@@ -66,7 +66,7 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 | `stopped` | clean exit; everything restored | `cause` (`SIGTERM`, `SIGINT`, `the event loop ended`); a start with no `stopped` before it means a crash or a kill |
 | `woken` | an event woke a scan | `reason` |
 | `condition` | the memory, heat or CPU condition changed | `memory_pressure`, `thrashing`, `free_percent`, `repacked_mb_per_second`, `swapped`, `thermal`, `saturated_clusters` |
-| `memory_user` | memory pressure turned critical; one per project, biggest first | `directory`, `bytes`, `programs[{name, bytes, largest_pid, largest_bytes}]`; `largest_pid` matches the program to the pids in samples and turn events |
+| `memory_user` | memory pressure turned critical; one per project, biggest first. Gathered beside the scan, so it can follow that scan's `sample` | `directory`, `bytes`, `programs[{name, bytes, largest_pid, largest_bytes}]`; `largest_pid` matches the program to the pids in samples and turn events |
 | `scan_interval` | the interval changed | `seconds` |
 | `agent_yields` | a new agent got `nice` | `pid`, `name`, `nice` |
 | `agent_work_to_background` | the first agent processes entered background mode after none were there; `changed` distinguishes a priority change from work that was already backgrounded | `pressure` (memory and heat only), `scope` (`idle`: only idle work; `all`: heat in the last `agent_release_after_seconds`, or saturated performance cores or thrashing in this reading), `requested`, `moved`, `changed`, `restored` |
@@ -159,6 +159,12 @@ Which projects hold memory when it runs out:
 
 ```sh
 pgd log --event memory_user --fields time,directory,bytes,programs
+```
+
+Does the guard miss any agent work? Builds and test runners in this list ran at the user's own priority, which is right only when the user started them:
+
+```sh
+pgd log --since 1d --event sample --each busiest_processes --where 'busiest_processes.agent_work=false' --where 'busiest_processes.cpu_percent>50' --group-by busiest_processes.name
 ```
 
 Which processes count as agent work now, and in which mode: `pgd agents`. Whether the daemon runs, which version, and its latest reading: `pgd status`. `pgd` is `pressure-guard`'s short name; either works.
