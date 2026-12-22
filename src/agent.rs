@@ -386,7 +386,7 @@ mod tests {
         }
         let child = child_of(agent.id()).expect("the agent's child");
         let own_nice = system::niceness(std::process::id()).unwrap();
-        let agent_nice = own_nice + 3;
+        let agent_nice = own_nice.max(0) + 3;
         let mut guard = Agent::new(
             Config { agent_programs: vec![name], agent_nice, ..Config::default() },
             Probe::new(),

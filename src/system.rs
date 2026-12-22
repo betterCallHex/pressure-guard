@@ -1279,14 +1279,16 @@ mod tests {
 
     #[test]
     fn age_counts_from_the_moment_a_process_started() {
+        const CLOCKS_DISAGREE_BY: Duration = Duration::from_millis(10);
         let asked = Instant::now();
         let mut child = std::process::Command::new("/bin/sleep").arg("10").spawn().unwrap();
         std::thread::sleep(Duration::from_millis(100));
         let age = age(child.id());
-        let at_most = asked.elapsed();
+        let at_least = Duration::from_millis(100) - CLOCKS_DISAGREE_BY;
+        let at_most = asked.elapsed() + CLOCKS_DISAGREE_BY;
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(age.is_some_and(|age| age >= Duration::from_millis(100) && age <= at_most), "{age:?} of {at_most:?}");
+        assert!(age.is_some_and(|age| age >= at_least && age <= at_most), "{age:?}, expected {at_least:?} to {at_most:?}");
     }
 
     #[test]
