@@ -352,7 +352,7 @@ pub fn agents(config: &Config) -> String {
         return format!("No agent work running: no {} process, and none at nice {} or more.", config.agent_programs.join(" or "), config.agent_nice);
     }
     let mut rows: Vec<(u64, u32)> =
-        work.everything.iter().map(|pid| (system::memory_footprint(*pid).unwrap_or(0), *pid)).collect();
+        work.everything.iter().map(|pid| (system::memory_use(*pid).unwrap_or_default().footprint_bytes, *pid)).collect();
     rows.sort_by(|a, b| b.cmp(a));
     let mut table = vec![format!("{:>7} {:>4} {:<11} {:<8} {:>9}  name", "pid", "nice", "mode", "found", "memory")];
     for (bytes, pid) in rows {
