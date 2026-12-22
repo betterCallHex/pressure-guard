@@ -7,12 +7,14 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_ANCESTRY: usize = 64;
 const IDLE_DISK_BYTES_PER_SECOND: f64 = 1024.0 * 1024.0;
 const IDLE_PAGE_FAULTS_PER_SECOND: f64 = 64.0;
 const SHORTEST_REPACK_WINDOW: Duration = Duration::from_millis(500);
+const LONGEST_WAIT_FOR_A_BUNDLE: Duration = Duration::from_millis(20);
 const EFFICIENCY_CLUSTER: &str = "efficiency";
 const SHELLS: [&str; 8] = ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"];
 
@@ -467,11 +469,23 @@ fn process_table() -> HashMap<u32, ProcessEntry> {
 }
 
 fn all_pids() -> Vec<u32> {
-    let estimate = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    let mut pids = vec![0 as libc::pid_t; usize::try_from(estimate).unwrap_or(0) + 256];
-    let bytes = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())).unwrap_or(libc::c_int::MAX);
-    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-    pids.truncate(usize::try_from(count).unwrap_or(0));
+    const PROC_ALL_PIDS: u32 = 1;
+    list_pids(PROC_ALL_PIDS, 0)
+}
+
+pub fn own_user_pids() -> Vec<u32> {
+    const PROC_UID_ONLY: u32 = 4;
+    list_pids(PROC_UID_ONLY, unsafe { libc::getuid() })
+}
+
+fn list_pids(kind: u32, of: u32) -> Vec<u32> {
+    const PID_BYTES: usize = std::mem::size_of::<libc::pid_t>();
+    let count = |bytes: libc::c_int| usize::try_from(bytes).unwrap_or(0) / PID_BYTES;
+    let estimate = unsafe { libc::proc_listpids(kind, of, std::ptr::null_mut(), 0) };
+    let mut pids = vec![0 as libc::pid_t; count(estimate) + 256];
+    let room = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())).unwrap_or(libc::c_int::MAX);
+    let written = unsafe { libc::proc_listpids(kind, of, pids.as_mut_ptr().cast(), room) };
+    pids.truncate(count(written));
     pids.into_iter().filter_map(|pid| u32::try_from(pid).ok()).collect()
 }
 
@@ -790,7 +804,7 @@ fn has_reaped_children(pid: u32) -> bool {
     status == 0 && usage.ri_child_elapsed_abstime > 0
 }
 
-fn is_marked_as_agent_work(pid: u32, config: &Config) -> bool {
+pub fn is_marked_as_agent_work(pid: u32, config: &Config) -> bool {
     config.agent_nice > 0 && niceness(pid).is_some_and(|nice| nice >= config.agent_nice)
 }
 
@@ -820,6 +834,12 @@ pub fn hold(pid: u32) -> std::io::Result<()> {
 
 pub fn resume(pid: u32) -> std::io::Result<()> {
     send_signal(pid, libc::SIGCONT)
+}
+
+pub fn age(pid: u32) -> Option<Duration> {
+    let info = bsd_info(pid)?;
+    let started = Duration::from_secs(info.pbi_start_tvsec) + Duration::from_micros(info.pbi_start_tvusec);
+    SystemTime::now().duration_since(UNIX_EPOCH).ok()?.checked_sub(started)
 }
 
 pub fn started_by_an_interactive_shell(pid: u32) -> bool {
@@ -997,6 +1017,17 @@ fn label(pid: u32, path: &Path) -> String {
         return "claude".to_string();
     }
     executable_name(pid, path)
+}
+
+pub fn is_agent(pid: u32, config: &Config) -> bool {
+    let path = process_path(pid);
+    config.is_agent_program(&label(pid, &path)) && is_app_within(LONGEST_WAIT_FOR_A_BUNDLE, path) == Some(false)
+}
+
+fn is_app_within(at_most: Duration, executable: PathBuf) -> Option<bool> {
+    let (verdict, answer) = channel();
+    std::thread::spawn(move || verdict.send(is_app(&executable)));
+    answer.recv_timeout(at_most).ok()
 }
 
 fn agent_program(pid: u32, path: &Path, config: &Config) -> Option<String> {
@@ -1244,6 +1275,20 @@ mod tests {
     fn swap_and_free_disk_are_readable_without_root() {
         assert!(swap_used_megabytes().is_some());
         assert!(disk_free_gigabytes().is_some_and(|gigabytes| gigabytes > 0));
+    }
+
+    #[test]
+    fn age_counts_from_the_moment_a_process_started() {
+        const CLOCKS_DISAGREE_BY: Duration = Duration::from_millis(10);
+        let asked = Instant::now();
+        let mut child = std::process::Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let age = age(child.id());
+        let at_least = Duration::from_millis(100) - CLOCKS_DISAGREE_BY;
+        let at_most = asked.elapsed() + CLOCKS_DISAGREE_BY;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(age.is_some_and(|age| age >= at_least && age <= at_most), "{age:?}, expected {at_least:?} to {at_most:?}");
     }
 
     #[test]

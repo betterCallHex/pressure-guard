@@ -68,7 +68,7 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 | `condition` | the memory, heat or CPU condition changed | `memory_pressure`, `thrashing`, `free_percent`, `repacked_mb_per_second`, `swapped`, `thermal`, `saturated_clusters` |
 | `memory_user` | memory pressure turned critical; one per project, biggest first. Gathered beside the scan, so it can follow that scan's `sample` | `directory`, `bytes`, `programs[{name, bytes, largest_pid, largest_bytes}]`; `largest_pid` matches the program to the pids in samples and turn events |
 | `scan_interval` | the interval changed | `seconds` |
-| `agent_yields` | a new agent got `nice` | `pid`, `name`, `nice` |
+| `agent_yields` | a new agent got `nice` | `pid`, `name`, `nice`, `niced_after_ms` (how long after its process started; whatever it detached before then escaped the guard). `null` when it already had the level: born with it from the agent that started it, or niced by a previous run. A wrapper that turns into the agent later (`exec`) counts from the wrapper's start |
 | `agent_work_to_background` | the first agent processes entered background mode after none were there; `changed` distinguishes a priority change from work that was already backgrounded | `pressure` (memory and heat only), `scope` (`idle`: only idle work; `all`: heat in the last `agent_release_after_seconds`, or saturated performance cores or thrashing in this reading), `requested`, `moved`, `changed`, `restored` |
 | `agent_work_to_full_speed` | the last agent processes left background mode: a calm `agent_release_after_seconds` passed, the performance cores stopped reading saturated, or the mode stays in the background (under pressure, or less than a calm `agent_release_after_seconds` since) with no agent process idle | `restored`, `background_seconds` |
 | `turns_started` | memory short: memory-heavy jobs take turns. This includes critical pressure, thrashing, or elevated pressure with swap-out | `memory_pressure`, `repacked_mb_per_second`, `turn_seconds`, `running[]`, `waiting[]`, `left_running[]` (each `{pid, name, footprint_mb, resident_mb}`). `footprint_mb` counts compressed and swapped memory, `resident_mb` only what is in RAM (shared file pages included). `left_running` holds the busy jobs heavy enough by footprint but with under half of `turn_megabytes` resident, so they do not queue. A hold shrinks `resident_mb`: a job new to `waiting` shows what it had before its hold, one held for longer what the hold left |
@@ -109,6 +109,12 @@ Which programs are held most often:
 
 ```sh
 pgd log --since 1d --event turns_ended --each jobs --group-by jobs.name --limit 10
+```
+
+Which new agents went longest without their nice level:
+
+```sh
+pgd log --since 1d --event agent_yields --where 'niced_after_ms>0' --sort -niced_after_ms --limit 10 --fields time,pid,name,niced_after_ms
 ```
 
 What the guard was doing around a moment the user reports a freeze (here 14:07):
