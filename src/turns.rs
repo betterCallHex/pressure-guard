@@ -10,6 +10,7 @@ pub const QUIET_RUNNER_LOSES_ITS_TURN_AFTER: Duration = Duration::from_secs(3);
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const SETTLES_AFTER_HOLDING: Duration = Duration::from_secs(3);
 const TURNS_TO_SETTLE_AFTER_RESUMING: u32 = 3;
+const FAR_HEAVIER_THAN_THE_LIGHTEST: u64 = 2;
 
 pub struct Turns {
     dry_run: bool,
@@ -220,12 +221,19 @@ fn heavy_busy_jobs(
     let mut jobs: Vec<(u64, u32)> = work
         .everything
         .iter()
-        .filter(|pid| !agents.contains(pid) && active.contains(pid) && !held.contains(pid))
+        .filter(|pid| !agents.contains(pid) && (active.contains(pid) || held.contains(pid)))
         .filter_map(|pid| Some((probe.memory_footprint(*pid)?, *pid)))
         .filter(|(footprint, pid)| config.takes_turns_from(*footprint) && !system::started_by_an_interactive_shell(*pid))
         .collect();
     jobs.sort_by(|left, right| right.cmp(left));
-    jobs.into_iter().map(|(_, pid)| pid).collect()
+    let taking_turns = heaviest_that_suffice(&jobs, config);
+    taking_turns.iter().map(|(_, pid)| *pid).filter(|pid| !held.contains(pid)).collect()
+}
+
+fn heaviest_that_suffice<'a>(heaviest_first: &'a [(u64, u32)], config: &Config) -> &'a [(u64, u32)] {
+    let far_heavier =
+        heaviest_first.partition_point(|(footprint, _)| config.takes_turns_from(footprint / FAR_HEAVIER_THAN_THE_LIGHTEST));
+    if far_heavier > 1 { &heaviest_first[..far_heavier] } else { heaviest_first }
 }
 
 fn memory_reading(snapshot: &Snapshot, config: &Config) -> Memory {
@@ -475,6 +483,19 @@ mod tests {
     fn a_shortage_lets_half_the_heavy_jobs_run_and_holds_the_lighter_half() {
         let rota = next_rota(None, &jobs(&[10, 11, 12, 13], &[]), Memory::Short, TURN, Instant::now()).unwrap();
         assert_eq!((rota.running_at_once, held_by(&rota)), (2, vec![12, 13]));
+    }
+
+    #[test]
+    fn lighter_jobs_take_turns_only_while_fewer_than_two_far_heavier_ones_can() {
+        let config = Config::default();
+        let taking_turns = |megabytes: &[u64]| {
+            let jobs: Vec<(u64, u32)> = megabytes.iter().zip(10..).map(|(size, pid)| (size << 20, pid)).collect();
+            heaviest_that_suffice(&jobs, &config).len()
+        };
+        assert_eq!(taking_turns(&[1900, 512, 511, 300, 270]), 2);
+        assert_eq!(taking_turns(&[1900, 511, 300, 270]), 4);
+        assert_eq!(taking_turns(&[400, 300, 270]), 3);
+        assert_eq!(taking_turns(&[]), 0);
     }
 
     #[test]
