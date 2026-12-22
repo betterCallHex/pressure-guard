@@ -6,7 +6,7 @@ use crate::journal::{log, record};
 use crate::newcomers::Newcomers;
 use crate::policy;
 use crate::system::{self, Probe, Snapshot, Stress};
-use crate::turns::{self, Activity, Turns};
+use crate::turns::{Activity, Turns};
 use crate::user_wait::{LatenessProbe, UserWait};
 use dispatch2::{DispatchRetained, DispatchSource, DispatchTime};
 use serde_json::json;
@@ -148,7 +148,7 @@ impl Agent {
         let work = self.probe.agent_work(&self.config);
         let activity = Activity {
             active: self.probe.active_pids(),
-            gone_quiet: self.probe.pids_idle_for(turns::QUIET_RUNNER_LOSES_ITS_TURN_AFTER),
+            idle_for: self.probe.idle_times(),
         };
         let idle_agent_work = work.everything.iter().filter(|pid| idle.contains(pid)).count();
         let inventory_ms = elapsed_ms(stage);
