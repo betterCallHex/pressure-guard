@@ -1,7 +1,8 @@
 use crate::config::Config;
 use crate::enforcer::Enforcer;
 use crate::housekeeping::Housekeeper;
-use crate::journal::{self, log, record};
+use crate::disk;
+use crate::journal::{log, record};
 use crate::policy;
 use crate::system::{self, Probe, Snapshot, Stress};
 use crate::turns::{self, Activity, Turns};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub const MEMORY_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_SCAN_GAP: Duration = Duration::from_secs(1);
-const LAST_LINES_WRITTEN_WITHIN: Duration = Duration::from_secs(5);
+const LAST_WRITES_DONE_WITHIN:Duration = Duration::from_secs(5);
 
 pub struct Agent {
     config: Config,
@@ -250,7 +251,7 @@ impl Agent {
             ),
             json!({ "cause": cause }),
         );
-        journal::finish_writing(LAST_LINES_WRITTEN_WITHIN);
+        disk::finish(LAST_WRITES_DONE_WITHIN);
     }
 
     fn log_condition(&mut self, snapshot: &Snapshot) {

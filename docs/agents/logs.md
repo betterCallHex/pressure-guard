@@ -29,7 +29,7 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 |---|---|
 | `trigger` | `timer`, or what woke the scan (`a memory pressure change`, `a thermal state change`, `memory starting to thrash`) |
 | `scan_ms` | wall time the scan took; the "stays light" budget |
-| `scan_stages_ms` | wall time in preflight, the probe, condition logging, policy, agent inventory, turns, housekeeping, enforcement, reschedule and user-wait stages, in the order they run. Disk writes of the log happen on their own thread and are in no stage |
+| `scan_stages_ms` | wall time in preflight, the probe, condition logging, policy, agent inventory, turns, housekeeping, enforcement, reschedule and user-wait stages, in the order they run. The log and the state file are written on their own thread and are in no stage |
 | `probe_stages_ms` | probe time split into process table, app discovery, resource usage, process descriptions and system counters |
 | `next_scan_seconds` | interval chosen after this scan |
 | `memory.pressure` | `normal`, `elevated` or `critical`, as pressure-guard sees it (kernel level, early free %, or thrashing) |

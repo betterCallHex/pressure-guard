@@ -1,6 +1,7 @@
 mod agent;
 mod cli;
 mod config;
+mod disk;
 mod enforcer;
 mod events;
 mod housekeeping;
@@ -119,7 +120,7 @@ fn run(dry_run: bool) -> ExitCode {
     if dry_run {
         journal::mark_dry_run();
     }
-    journal::write_on_its_own_thread();
+    disk::write_on_its_own_thread();
     let _heartbeat = (!dry_run).then(|| {
         let watchdog = RefCell::new(Watchdog::spawn());
         events::every(watchdog::BEAT_INTERVAL, move || watchdog.borrow_mut().beat())
