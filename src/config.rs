@@ -1,9 +1,10 @@
-use crate::system::{Stress, Swapping};
+use crate::system::{MemoryUse, Stress, Swapping};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 const SPILLING_TO_SWAP_MEGABYTES_PER_SECOND: f64 = 10.0;
+const COLD_DIVISOR: u64 = 2;
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -137,6 +138,10 @@ impl Config {
 
     pub fn takes_turns_from(&self, footprint_bytes: u64) -> bool {
         footprint_bytes >= self.turn_megabytes << 20
+    }
+
+    pub fn is_cold(&self, memory: MemoryUse) -> bool {
+        memory.resident_bytes < (self.turn_megabytes << 20) / COLD_DIVISOR
     }
 }
 

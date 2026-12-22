@@ -139,7 +139,7 @@ struct Tracked {
     page_faults: u32,
     page_ins: u64,
     page_ins_per_second: f64,
-    footprint_bytes: u64,
+    memory: MemoryUse,
     reaped_children: bool,
     responsible: u32,
     read_at: Instant,
@@ -201,8 +201,14 @@ struct ResourceUsage {
     disk_bytes: u64,
     page_faults: u32,
     page_ins: u64,
-    footprint_bytes: u64,
+    memory: MemoryUse,
     reaped_children: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MemoryUse {
+    pub footprint_bytes: u64,
+    pub resident_bytes: u64,
 }
 
 unsafe extern "C" {
@@ -292,8 +298,8 @@ impl Probe {
         )
     }
 
-    pub fn memory_footprint(&self, pid: u32) -> Option<u64> {
-        self.tracked.get(&pid).map(|tracked| tracked.footprint_bytes).or_else(|| memory_footprint(pid))
+    pub fn memory_use(&self, pid: u32) -> Option<MemoryUse> {
+        self.tracked.get(&pid).map(|tracked| tracked.memory).or_else(|| memory_use(pid))
     }
 
     pub fn idle_pids(&self, config: &Config) -> HashSet<u32> {
@@ -410,7 +416,7 @@ impl Probe {
             page_faults: usage.page_faults,
             page_ins: usage.page_ins,
             page_ins_per_second,
-            footprint_bytes: usage.footprint_bytes,
+            memory: usage.memory,
             reaped_children: usage.reaped_children,
             responsible: previous.map_or_else(|| responsible_pid(pid), |previous| previous.responsible),
             read_at: now,
@@ -486,7 +492,7 @@ fn resource_usage(pid: u32) -> Option<ResourceUsage> {
         disk_bytes: usage.ri_diskio_bytesread + usage.ri_diskio_byteswritten,
         page_faults: page_faults(pid),
         page_ins: usage.ri_pageins,
-        footprint_bytes: usage.ri_phys_footprint,
+        memory: MemoryUse { footprint_bytes: usage.ri_phys_footprint, resident_bytes: usage.ri_resident_size },
         reaped_children: usage.ri_child_elapsed_abstime > 0,
     })
 }
@@ -924,7 +930,7 @@ pub fn memory_by_project() -> Vec<ProjectMemory> {
         let Some(root) = working_directory(pid).and_then(|directory| project_root(directory, &mut roots)) else {
             continue;
         };
-        let Some(bytes) = memory_footprint(pid) else {
+        let Some(bytes) = memory_use(pid).map(|memory| memory.footprint_bytes) else {
             continue;
         };
         projects
@@ -1034,10 +1040,11 @@ fn project_root(directory: PathBuf, cache: &mut HashMap<PathBuf, Option<PathBuf>
     root
 }
 
-pub fn memory_footprint(pid: u32) -> Option<u64> {
+pub fn memory_use(pid: u32) -> Option<MemoryUse> {
     let mut usage: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
     let status = unsafe { libc::proc_pid_rusage(pid as libc::c_int, libc::RUSAGE_INFO_V0, (&raw mut usage).cast()) };
-    (status == 0).then_some(usage.ri_phys_footprint)
+    (status == 0)
+        .then_some(MemoryUse { footprint_bytes: usage.ri_phys_footprint, resident_bytes: usage.ri_resident_size })
 }
 
 pub fn swap_used_megabytes() -> Option<u64> {

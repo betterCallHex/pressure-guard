@@ -71,10 +71,10 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 | `agent_yields` | a new agent got `nice` | `pid`, `name`, `nice` |
 | `agent_work_to_background` | the first agent processes entered background mode after none were there; `changed` distinguishes a priority change from work that was already backgrounded | `pressure` (memory and heat only), `scope` (`idle`: only idle work; `all`: heat in the last `agent_release_after_seconds`, or saturated performance cores or thrashing in this reading), `requested`, `moved`, `changed`, `restored` |
 | `agent_work_to_full_speed` | the last agent processes left background mode: a calm `agent_release_after_seconds` passed, the performance cores stopped reading saturated, or the mode stays in the background (under pressure, or less than a calm `agent_release_after_seconds` since) with no agent process idle | `restored`, `background_seconds` |
-| `turns_started` | memory short: memory-heavy jobs take turns. This includes critical pressure, thrashing, or elevated pressure with swap-out | `memory_pressure`, `repacked_mb_per_second`, `turn_seconds`, `running[]`, `waiting[]` (each `{pid, name, footprint_mb}`) |
-| `turns_resized` | the number running at once changed | `memory_pressure`, `repacked_mb_per_second`, `swapped`, `running[]`, `waiting[]` |
-| `turns_ended` | memory has room again | `after_seconds`, `jobs[]` (every job the rota saw, longest held first: `{pid, name, held_seconds, peak_footprint_mb, ended_while_held}`) |
-| `turn_job_ended` | a held job exited before its turn came. A stopped process cannot run, so something else ended it (a `SIGKILL`, often a timeout in whatever started it): the job did not run to its end | `pid`, `name`, `held_seconds` (in all, this rota), `peak_footprint_mb` |
+| `turns_started` | memory short: memory-heavy jobs take turns. This includes critical pressure, thrashing, or elevated pressure with swap-out | `memory_pressure`, `repacked_mb_per_second`, `turn_seconds`, `running[]`, `waiting[]`, `left_running[]` (each `{pid, name, footprint_mb, resident_mb}`). `footprint_mb` counts compressed and swapped memory, `resident_mb` only what is in RAM (shared file pages included). `left_running` holds the busy jobs heavy enough by footprint but with under half of `turn_megabytes` resident, so they do not queue. A hold shrinks `resident_mb`: a job new to `waiting` shows what it had before its hold, one held for longer what the hold left |
+| `turns_resized` | the number running at once changed | `memory_pressure`, `repacked_mb_per_second`, `swapped`, `running[]`, `waiting[]`, `left_running[]` |
+| `turns_ended` | memory has room again | `after_seconds`, `jobs[]` (every job the rota saw, longest held first: `{pid, name, held_seconds, peak_footprint_mb, peak_resident_mb, ended_while_held}`). A resident floor above a job's `peak_resident_mb` would never have held it |
+| `turn_job_ended` | a held job exited before its turn came. A stopped process cannot run, so something else ended it (a `SIGKILL`, often a timeout in whatever started it): the job did not run to its end | `pid`, `name`, `held_seconds` (in all, this rota), `peak_footprint_mb`, `peak_resident_mb` |
 | | | Turn events fire only when turns start, end, or change how many run at once. Jobs that join the queue in between (only while memory is short) show only in each sample's `agent_work.waiting_their_turn`, so a sample can list more jobs waiting than the last turn event did |
 | `turns_recovered` | start-up resumed jobs a previous run left held | `resumed` |
 | `service_slowed` | a macOS service went to background priority | `pid`, `name`, `cpu_percent`, `reason` (`runaway`, `stress`, `still_cooling`), `because` |
@@ -102,7 +102,7 @@ Which jobs waited longest for a turn, and how big they grew:
 
 ```sh
 pgd log --since 1d --event turns_ended --each jobs --where 'jobs.held_seconds>0' --sort -jobs.held_seconds --limit 10 \
-  --fields time,jobs.name,jobs.held_seconds,jobs.peak_footprint_mb,jobs.ended_while_held
+  --fields time,jobs.name,jobs.held_seconds,jobs.peak_footprint_mb,jobs.peak_resident_mb,jobs.ended_while_held
 ```
 
 Which programs are held most often:

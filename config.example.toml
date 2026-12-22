@@ -54,7 +54,8 @@ thrashing_megabytes_per_second = 600
 # to the ones that waited every turn_seconds, and every third of a turn that passes with room to spare (repacking
 # under thrashing_megabytes_per_second and under 10 MB/s written to swap — or every 3s once memory pressure
 # returns to normal) lets twice as many run.
-# A job that grows heavy while memory has room runs and never joins the queue.
+# A job that grows heavy while memory has room runs and never joins the queue, and one with less than half of
+# turn_megabytes in RAM (the rest compressed or swapped out) keeps running, since holding it frees almost nothing.
 # Every job runs to its end; agents and anything started by an interactive shell are never held (0 seconds turns this off).
 turn_seconds = 30
 turn_megabytes = 256
