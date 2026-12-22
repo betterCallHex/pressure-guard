@@ -3,6 +3,7 @@ use crate::enforcer::Enforcer;
 use crate::housekeeping::Housekeeper;
 use crate::disk;
 use crate::journal::{log, record};
+use crate::newcomers::Newcomers;
 use crate::policy;
 use crate::system::{self, Probe, Snapshot, Stress};
 use crate::turns::{self, Activity, Turns};
@@ -11,7 +12,7 @@ use dispatch2::{DispatchRetained, DispatchSource, DispatchTime};
 use serde_json::json;
 use std::time::{Duration, Instant, SystemTime};
 
-pub const MEMORY_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+pub const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_SCAN_GAP: Duration = Duration::from_secs(1);
 const LAST_WRITES_DONE_WITHIN:Duration = Duration::from_secs(5);
 
@@ -23,6 +24,7 @@ pub struct Agent {
     enforcer: Enforcer,
     housekeeper: Housekeeper,
     turns: Turns,
+    newcomers: Newcomers,
     thrashing: bool,
     memory: Stress,
     thermal: Stress,
@@ -51,6 +53,7 @@ impl Agent {
             enforcer,
             housekeeper,
             turns,
+            newcomers: Newcomers::default(),
             thrashing: false,
             memory: Stress::Calm,
             thermal: Stress::Calm,
@@ -92,7 +95,18 @@ impl Agent {
         }
     }
 
-    pub fn watch_memory(&mut self) {
+    pub fn watch(&mut self) {
+        self.watch_for_new_agents();
+        self.watch_memory();
+    }
+
+    fn watch_for_new_agents(&mut self) {
+        if self.config.agent_nice > 0 && self.newcomers.include_an_agent_to_nice(&self.config) {
+            self.housekeeper.yield_to_user(&system::agent_work(&self.config), &self.config);
+        }
+    }
+
+    fn watch_memory(&mut self) {
         let repacked_megabytes_per_second = self.probe.repacked_megabytes_per_second();
         let thrashing = self.config.is_thrashing(repacked_megabytes_per_second, self.probe.swapping());
         let pressure = system::memory_pressure(self.config.early_memory_free_percent, thrashing);
@@ -102,7 +116,7 @@ impl Agent {
         let Some(reason) = reason else {
             return;
         };
-        if self.scan_interval.is_none_or(|interval| interval > MEMORY_WATCH_INTERVAL) || pressure == Stress::Critical {
+        if self.scan_interval.is_none_or(|interval| interval > WATCH_INTERVAL) || pressure == Stress::Critical {
             self.wake(reason);
         }
     }
@@ -358,6 +372,58 @@ fn elapsed_ms(start: Instant) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use std::process::{Child, Command};
+
+    #[test]
+    fn a_new_agent_and_the_child_it_already_started_get_the_nice_level_without_a_scan() {
+        let name = format!("pg-agent-{}", std::process::id());
+        let folder = std::env::temp_dir().join(&name);
+        let mut agent = start_agent_with_a_child(&folder, &name);
+        let started = Instant::now();
+        while child_of(agent.id()).is_none() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let child = child_of(agent.id()).expect("the agent's child");
+        let own_nice = system::niceness(std::process::id()).unwrap();
+        let agent_nice = own_nice + 3;
+        let mut guard = Agent::new(
+            Config { agent_programs: vec![name], agent_nice, ..Config::default() },
+            Probe::new(),
+            LatenessProbe::start(),
+            Enforcer::new(true),
+            Housekeeper::new(false),
+            Turns::new(true),
+        );
+        let nice_levels = || [agent.id(), child].map(|pid| system::niceness(pid).unwrap());
+        let before = nice_levels();
+        guard.watch_for_new_agents();
+        let after = nice_levels();
+        let _ = Command::new("/bin/kill").arg(child.to_string()).status();
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!((before, after), ([own_nice; 2], [agent_nice; 2]), "(agent, its child)");
+    }
+
+    fn start_agent_with_a_child(folder: &Path, name: &str) -> Child {
+        const SOURCE: &str = r#"#include <unistd.h>
+            int main(void) {
+                if (fork() == 0) execl("/bin/sleep", "sleep", "30", (char *)0);
+                sleep(30);
+            }"#;
+        let source = folder.join("agent.c");
+        let program = folder.join(name);
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(&source, SOURCE).unwrap();
+        assert!(Command::new("cc").arg("-o").args([&program, &source]).status().unwrap().success());
+        Command::new(&program).spawn().unwrap()
+    }
+
+    fn child_of(pid: u32) -> Option<u32> {
+        let found = Command::new("/usr/bin/pgrep").args(["-x", "-P", &pid.to_string(), "sleep"]).output().unwrap();
+        String::from_utf8_lossy(&found.stdout).trim().parse().ok()
+    }
 
     #[test]
     fn a_burst_of_wake_ups_is_folded_into_one_scan_a_second() {

@@ -109,15 +109,21 @@ impl Housekeeper {
         self.mode = Mode::FullSpeed;
     }
 
-    fn yield_to_user(&mut self, work: &AgentWork, config: &Config) {
+    pub fn yield_to_user(&mut self, work: &AgentWork, config: &Config) {
         if config.agent_nice <= 0 {
             return;
         }
         for (pid, name) in work.agents.iter().filter(|(pid, _)| !self.yielding_agents.contains(pid)) {
+            let ran_without_nice = (!system::is_marked_as_agent_work(*pid, config)).then(|| system::age(*pid)).flatten();
             log(
                 "agent_yields",
                 &format!("{name} agent ({pid}) and everything it starts now yield the CPU to you (nice {})", config.agent_nice),
-                json!({ "pid": pid, "name": name, "nice": config.agent_nice }),
+                json!({
+                    "pid": pid,
+                    "name": name,
+                    "nice": config.agent_nice,
+                    "niced_after_ms": ran_without_nice.map(|age| age.as_millis() as u64),
+                }),
             );
         }
         self.yielding_agents = work.agents.iter().map(|(pid, _)| *pid).collect();

@@ -6,6 +6,7 @@ mod enforcer;
 mod events;
 mod housekeeping;
 mod journal;
+mod newcomers;
 mod policy;
 mod query;
 mod review;
@@ -135,9 +136,9 @@ fn run(dry_run: bool) -> ExitCode {
     );
     let agent = Rc::new(RefCell::new(agent));
     let _subscriptions = events::subscribe(&agent);
-    let _memory_watch = events::every(agent::MEMORY_WATCH_INTERVAL, {
+    let _watch = events::every(agent::WATCH_INTERVAL, {
         let agent = Rc::clone(&agent);
-        move || agent.borrow_mut().watch_memory()
+        move || agent.borrow_mut().watch()
     });
     agent.borrow_mut().start();
     NSRunLoop::mainRunLoop().run();
