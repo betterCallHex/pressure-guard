@@ -1,12 +1,13 @@
 use crate::config::Config;
 use crate::system::{self, AgentWork, MemoryUse, Probe, Snapshot, Stress};
 use crate::friendly_duration;
-use crate::journal::log;
+use crate::journal::{log, record};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-pub const QUIET_RUNNER_LOSES_ITS_TURN_AFTER: Duration = Duration::from_secs(3);
+const QUIET_RUNNER_LENDS_ITS_TURN_AFTER: Duration = Duration::from_millis(900);
+const QUIET_RUNNER_LOSES_ITS_TURN_AFTER: Duration = Duration::from_secs(3);
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const SETTLES_AFTER_HOLDING: Duration = Duration::from_secs(3);
 const TURNS_TO_SETTLE_AFTER_RESUMING: u32 = 3;
@@ -31,15 +32,26 @@ struct Ledger {
 struct JobRecord {
     name: String,
     held: Duration,
+    waited_for_this_turn: Duration,
+    turn: Option<TurnRecord>,
+    resident_bytes: u64,
     peak_footprint_bytes: u64,
     peak_resident_bytes: u64,
     ended_while_held: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+struct TurnRecord {
+    started: Instant,
+    resident_bytes: u64,
+    lent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 struct Rota {
     queue: Vec<u32>,
     running_at_once: usize,
+    lent: usize,
     since: Instant,
     turn_started: Instant,
     settled_from: Instant,
@@ -59,7 +71,8 @@ struct Jobs {
     alive: BTreeSet<u32>,
     heavy: Vec<u32>,
     held: BTreeSet<u32>,
-    gone_quiet: HashSet<u32>,
+    pausing: BTreeSet<u32>,
+    gone_quiet: BTreeSet<u32>,
     cold: BTreeSet<u32>,
 }
 
@@ -71,7 +84,7 @@ struct BusyJob {
 
 pub struct Activity {
     pub active: HashSet<u32>,
-    pub gone_quiet: HashSet<u32>,
+    pub idle_for: HashMap<u32, Duration>,
 }
 
 impl Turns {
@@ -116,7 +129,8 @@ impl Turns {
             alive: work.everything.iter().copied().collect(),
             heavy: heavy_jobs(&busy, &in_rota, config),
             held: self.held.clone(),
-            gone_quiet: activity.gone_quiet,
+            pausing: self.quiet_runners(&activity.idle_for, QUIET_RUNNER_LENDS_ITS_TURN_AFTER, now),
+            gone_quiet: self.quiet_runners(&activity.idle_for, QUIET_RUNNER_LOSES_ITS_TURN_AFTER, now),
             cold: self.cold_runners(&in_rota, |pid| probe.memory_use(pid), settling_time(turn), now, config),
         };
         let after = next_rota(before.clone(), &jobs, memory, turn, now);
@@ -124,6 +138,12 @@ impl Turns {
         self.ledger.record(queue, &self.held, now, system::process_name, |pid| probe.memory_use(pid));
         for pid in ended {
             announce_ended(pid, self.ledger.mark_ended(pid));
+        }
+        for turn in before.iter().flat_map(|before| self.ledger.end_turns(before, after.as_ref(), &jobs, now)) {
+            record("turn_taken", turn);
+        }
+        if let Some(rota) = &after {
+            self.ledger.start_turns(rota, now);
         }
         let left_running: Vec<BusyJob> =
             busy.into_iter().filter(|job| config.is_cold(job.memory) && !queue.contains(&job.pid)).collect();
@@ -156,6 +176,16 @@ impl Turns {
 
     fn ended_while_held(&self) -> Vec<u32> {
         self.held.iter().copied().filter(|pid| !system::is_alive(*pid)).collect()
+    }
+
+    fn quiet_runners(&self, idle_for: &HashMap<u32, Duration>, at_least: Duration, now: Instant) -> BTreeSet<u32> {
+        let resumed_long_enough_ago =
+            |pid: &u32| self.resumed_at.get(pid).is_none_or(|resumed_at| now - *resumed_at >= SCAN_INTERVAL + at_least);
+        idle_for
+            .iter()
+            .filter(|(pid, idle)| **idle >= at_least && !self.held.contains(pid) && resumed_long_enough_ago(pid))
+            .map(|(pid, _)| *pid)
+            .collect()
     }
 
     fn cold_runners(
@@ -204,16 +234,53 @@ impl Ledger {
             let job = self.jobs.entry(pid).or_insert_with(|| JobRecord {
                 name: name(pid),
                 held: Duration::ZERO,
+                waited_for_this_turn: Duration::ZERO,
+                turn: None,
+                resident_bytes: 0,
                 peak_footprint_bytes: 0,
                 peak_resident_bytes: 0,
                 ended_while_held: false,
             });
             let memory = memory_use(pid).unwrap_or_default();
+            job.resident_bytes = memory.resident_bytes;
             job.peak_footprint_bytes = job.peak_footprint_bytes.max(memory.footprint_bytes);
             job.peak_resident_bytes = job.peak_resident_bytes.max(memory.resident_bytes);
             if held.contains(&pid) {
                 job.held += since_last;
+                job.waited_for_this_turn += since_last;
             }
+        }
+    }
+
+    fn end_turns(&mut self, before: &Rota, after: Option<&Rota>, jobs: &Jobs, now: Instant) -> Vec<Value> {
+        let running = after.map_or(&[][..], Rota::running);
+        self.jobs
+            .iter_mut()
+            .filter(|(pid, _)| !running.contains(pid))
+            .filter_map(|(pid, job)| {
+                let turn = job.turn.take()?;
+                let waited = std::mem::take(&mut job.waited_for_this_turn);
+                Some(json!({
+                    "pid": pid,
+                    "name": job.name,
+                    "waited_seconds": whole_seconds(waited),
+                    "ran_seconds": whole_seconds(now - turn.started),
+                    "resident_mb_at_start": turn.resident_bytes >> 20,
+                    "resident_mb_at_end": job.resident_bytes >> 20,
+                    "lent": turn.lent,
+                    "ended": why_the_turn_ended(*pid, before, after, jobs),
+                }))
+            })
+            .collect()
+    }
+
+    fn start_turns(&mut self, rota: &Rota, now: Instant) {
+        for (place, pid) in rota.running().iter().enumerate() {
+            let Some(job) = self.jobs.get_mut(pid) else {
+                continue;
+            };
+            let resident_bytes = job.resident_bytes;
+            job.turn.get_or_insert(TurnRecord { started: now, resident_bytes, lent: place >= rota.running_at_once });
         }
     }
 
@@ -228,6 +295,29 @@ impl Ledger {
         jobs.sort_by_key(|(pid, job)| (std::cmp::Reverse(job.held), *pid));
         jobs
     }
+}
+
+fn why_the_turn_ended(pid: u32, before: &Rota, after: Option<&Rota>, jobs: &Jobs) -> &'static str {
+    if !jobs.alive.contains(&pid) {
+        return "exited";
+    }
+    if jobs.gone_quiet.contains(&pid) {
+        return "quiet";
+    }
+    let Some(after) = after else {
+        return "memory_has_room";
+    };
+    if !after.queue.contains(&pid) {
+        return "cold";
+    }
+    if after.running_at_once < before.running_at_once {
+        return "narrowed";
+    }
+    if after.turn_started != before.turn_started { "turn_over" } else { "lender_woke" }
+}
+
+fn whole_seconds(duration: Duration) -> u64 {
+    (duration + Duration::from_millis(500)).as_secs()
 }
 
 pub fn resume_work_left_held(config: &Config) -> usize {
@@ -302,6 +392,7 @@ fn next_rota(rota: Option<Rota>, jobs: &Jobs, memory: Memory, turn: Duration, no
         return (short && jobs.heavy.len() > 1).then(|| Rota::starting(&jobs.heavy, now));
     };
     rota.queue = rota.queue_with(jobs, short);
+    rota.lent = 0;
     match (memory, now >= rota.settled_from) {
         (Memory::Short, true) => rota.narrow(now),
         (Memory::Roomy, _) => rota.widen(settling_time(turn), now),
@@ -313,6 +404,7 @@ fn next_rota(rota: Option<Rota>, jobs: &Jobs, memory: Memory, turn: Duration, no
     }
     rota.pass_the_turn(jobs, turn, now);
     rota.let_cold_jobs_run(jobs);
+    rota.lend_a_pausing_runners_turn(jobs);
     Some(rota)
 }
 
@@ -321,6 +413,7 @@ impl Rota {
         Rota {
             queue: heaviest_first.to_vec(),
             running_at_once: half(heaviest_first.len()),
+            lent: 0,
             since: now,
             turn_started: now,
             settled_from: now + SETTLES_AFTER_HOLDING,
@@ -329,7 +422,7 @@ impl Rota {
     }
 
     fn running(&self) -> &[u32] {
-        &self.queue[..self.running_at_once.min(self.queue.len())]
+        &self.queue[..(self.running_at_once + self.lent).min(self.queue.len())]
     }
 
     fn waiting(&self) -> &[u32] {
@@ -342,7 +435,7 @@ impl Rota {
             .iter()
             .enumerate()
             .filter(|(place, pid)| {
-                let keeps_its_turn = *place < self.running_at_once && !jobs.gone_quiet.contains(pid);
+                let keeps_its_turn = *place < self.running().len() && !jobs.gone_quiet.contains(pid);
                 jobs.alive.contains(pid) && (keeps_its_turn || jobs.held.contains(pid) || jobs.heavy.contains(pid))
             })
             .map(|(_, pid)| pid);
@@ -383,6 +476,10 @@ impl Rota {
     fn let_cold_jobs_run(&mut self, jobs: &Jobs) {
         let waiting = self.queue.split_off(self.running().len());
         self.queue.extend(waiting.into_iter().filter(|pid| !jobs.cold.contains(pid)));
+    }
+
+    fn lend_a_pausing_runners_turn(&mut self, jobs: &Jobs) {
+        self.lent = usize::from(self.running().iter().any(|pid| jobs.pausing.contains(pid)));
     }
 }
 
@@ -534,7 +631,8 @@ mod tests {
             alive: heavy.iter().chain(held).copied().collect(),
             heavy: heavy.to_vec(),
             held: held.iter().copied().collect(),
-            gone_quiet: HashSet::new(),
+            pausing: BTreeSet::new(),
+            gone_quiet: BTreeSet::new(),
             cold: BTreeSet::new(),
         }
     }
@@ -738,9 +836,137 @@ mod tests {
         let later = start + Duration::from_secs(5);
         let rota = Rota { running_at_once: 1, ..Rota::starting(&[10, 11], start) };
         let pausing = Jobs { alive: BTreeSet::from([10, 11]), ..jobs(&[], &[11]) };
-        let quiet = Jobs { alive: BTreeSet::from([10, 11]), gone_quiet: HashSet::from([10]), ..jobs(&[], &[11]) };
+        let quiet = Jobs { alive: BTreeSet::from([10, 11]), gone_quiet: BTreeSet::from([10]), ..jobs(&[], &[11]) };
         assert_eq!(next_rota(Some(rota.clone()), &pausing, Memory::Short, TURN, later).unwrap().queue, [10, 11]);
         assert_eq!(next_rota(Some(rota), &quiet, Memory::Short, TURN, later).unwrap().queue, [11]);
+    }
+
+    fn pausing(runners: &[u32], active: &[u32], held: &[u32]) -> Jobs {
+        Jobs {
+            alive: runners.iter().chain(active).chain(held).copied().collect(),
+            pausing: runners.iter().copied().collect(),
+            ..jobs(active, held)
+        }
+    }
+
+    #[test]
+    fn a_pausing_runner_lends_its_turn_to_the_next_in_line_until_it_wakes_or_leaves() {
+        let start = Instant::now();
+        let at = |second| start + Duration::from_secs(second);
+        let rota = Rota { running_at_once: 1, ..Rota::starting(&[10, 11, 12], start) };
+        let lent = next_rota(Some(rota), &pausing(&[10], &[], &[11, 12]), Memory::Short, TURN, at(4)).unwrap();
+        assert_eq!((lent.running(), lent.waiting()), (&[10, 11][..], &[12][..]));
+        let woken = next_rota(Some(lent.clone()), &jobs(&[10, 11], &[12]), Memory::Short, TURN, at(5)).unwrap();
+        assert_eq!((woken.running(), woken.waiting()), (&[10][..], &[11, 12][..]));
+        let left = Jobs { gone_quiet: BTreeSet::from([10]), ..pausing(&[10], &[11], &[12]) };
+        let handed_over = next_rota(Some(lent), &left, Memory::Short, TURN, at(6)).unwrap();
+        assert_eq!((handed_over.running(), handed_over.waiting()), (&[11][..], &[12][..]));
+    }
+
+    #[test]
+    fn however_many_runners_pause_only_one_turn_is_lent() {
+        let start = Instant::now();
+        let at = |second| start + Duration::from_secs(second);
+        let rota = Rota { running_at_once: 2, ..Rota::starting(&[10, 11, 12, 13, 14], start) };
+        let both_pause = pausing(&[10, 11], &[], &[12, 13, 14]);
+        let lent = next_rota(Some(rota), &both_pause, Memory::Roomy, TURN, at(1)).unwrap();
+        assert_eq!(lent.running(), [10, 11, 12]);
+        let borrower_pauses_too = pausing(&[10, 11, 12], &[], &[13, 14]);
+        assert_eq!(next_rota(Some(lent), &borrower_pauses_too, Memory::Roomy, TURN, at(2)).unwrap().running(), [10, 11, 12]);
+    }
+
+    #[test]
+    fn a_lent_turn_neither_ends_the_rota_nor_counts_when_a_shortage_narrows_it() {
+        let start = Instant::now();
+        let at = |second| start + Duration::from_secs(second);
+        let one_waits = Rota { running_at_once: 1, ..Rota::starting(&[10, 11], start) };
+        let lent = next_rota(Some(one_waits), &pausing(&[10], &[], &[11]), Memory::Roomy, TURN, at(1)).unwrap();
+        let still_lent = next_rota(Some(lent), &pausing(&[10], &[11], &[]), Memory::Roomy, TURN, at(2)).unwrap();
+        assert_eq!((still_lent.running_at_once, still_lent.running()), (1, &[10, 11][..]));
+        let three_run = Rota { running_at_once: 2, lent: 1, ..Rota::starting(&[10, 11, 12, 13], start) };
+        let narrowed = next_rota(Some(three_run), &jobs(&[10, 11, 12], &[13]), Memory::Short, TURN, at(4)).unwrap();
+        assert_eq!((narrowed.running(), narrowed.waiting()), (&[10][..], &[11, 12, 13][..]));
+    }
+
+    #[test]
+    fn a_job_just_resumed_is_not_taken_for_quiet_from_the_time_it_was_held() {
+        let (never_held, resumed, held) = (10, 11, 12);
+        let mut turns = Turns::new(true);
+        turns.hold_only(BTreeSet::from([resumed, held]));
+        turns.hold_only(BTreeSet::from([held]));
+        let idle_for = HashMap::from([never_held, resumed, held].map(|pid| (pid, Duration::from_secs(60))));
+        let quiet_after = |seconds, at_least| {
+            turns.quiet_runners(&idle_for, at_least, Instant::now() + Duration::from_secs(seconds))
+        };
+        let (only_never_held, both_runners) = (BTreeSet::from([never_held]), BTreeSet::from([never_held, resumed]));
+        assert_eq!(quiet_after(1, QUIET_RUNNER_LENDS_ITS_TURN_AFTER), only_never_held);
+        assert_eq!(quiet_after(2, QUIET_RUNNER_LENDS_ITS_TURN_AFTER), both_runners);
+        assert_eq!(quiet_after(3, QUIET_RUNNER_LOSES_ITS_TURN_AFTER), only_never_held);
+        assert_eq!(quiet_after(4, QUIET_RUNNER_LOSES_ITS_TURN_AFTER), both_runners);
+    }
+
+    #[test]
+    fn each_turn_is_logged_once_as_it_ends_with_its_wait_its_run_and_why_it_ended() {
+        let start = Instant::now();
+        let at = |second| start + Duration::from_secs(second);
+        let name = |pid: u32| format!("job {pid}");
+        let mut ledger = Ledger::default();
+        let mut advance = |before: &Rota, jobs: &Jobs, memory, second, resident| {
+            let after = next_rota(Some(before.clone()), jobs, memory, TURN, at(second));
+            let queue = after.as_ref().map_or(&[][..], |rota| &rota.queue);
+            ledger.record(queue, &before.waiting().iter().copied().collect(), at(second), name, |_| Some(using(900, resident)));
+            let ended = ledger.end_turns(before, after.as_ref(), jobs, at(second));
+            after.iter().for_each(|rota| ledger.start_turns(rota, at(second)));
+            (after, ended)
+        };
+        let ends = |turns: &[Value]| -> Vec<(u64, String)> {
+            turns.iter().map(|turn| (turn["pid"].as_u64().unwrap(), turn["ended"].as_str().unwrap().to_string())).collect()
+        };
+        let rota = Rota { running_at_once: 1, ..Rota::starting(&[10, 11, 12, 13], start) };
+        let (rota, none) = advance(&rota, &jobs(&[10], &[11, 12, 13]), Memory::Churning, 0, 800);
+        assert_eq!(none, Vec::<Value>::new());
+        let (lent, none) = advance(&rota.unwrap(), &pausing(&[10], &[], &[11, 12, 13]), Memory::Churning, 5, 100);
+        assert_eq!(none, Vec::<Value>::new());
+        let (woken, called_back) = advance(&lent.unwrap(), &jobs(&[10, 11], &[12, 13]), Memory::Churning, 6, 300);
+        assert_eq!(
+            called_back,
+            [json!({
+                "pid": 11, "name": "job 11", "waited_seconds": 5, "ran_seconds": 1, "resident_mb_at_start": 100,
+                "resident_mb_at_end": 300, "lent": true, "ended": "lender_woke",
+            })]
+        );
+        let (passed, turn_over) = advance(&woken.unwrap(), &jobs(&[10], &[11, 12, 13]), Memory::Churning, 10, 400);
+        assert_eq!(ends(&turn_over), [(10, "turn_over".to_string())]);
+        let finished = jobs(&[], &[12, 13, 10]);
+        let (next, exited) = advance(&passed.unwrap(), &finished, Memory::Churning, 12, 400);
+        assert_eq!(ends(&exited), [(11, "exited".to_string())]);
+        assert_eq!((&exited[0]["waited_seconds"], &exited[0]["ran_seconds"]), (&json!(4), &json!(2)));
+        let went_quiet = Jobs { gone_quiet: BTreeSet::from([12]), ..pausing(&[12], &[], &[13, 10]) };
+        let (_, quiet) = advance(&next.unwrap(), &went_quiet, Memory::Churning, 15, 400);
+        assert_eq!(ends(&quiet), [(12, "quiet".to_string())]);
+    }
+
+    #[test]
+    fn a_turn_cut_short_by_a_shortage_differs_in_the_log_from_a_cold_job_running_on_and_from_memory_having_room() {
+        let start = Instant::now();
+        let two_run = Rota { running_at_once: 2, ..Rota::starting(&[10, 11, 12], start) };
+        let ends = |rota: &Rota, jobs: &Jobs, memory, now| -> Vec<(u32, &'static str)> {
+            let after = next_rota(Some(rota.clone()), jobs, memory, TURN, now);
+            let still_running = after.as_ref().map_or(&[][..], Rota::running);
+            let ended = rota.running().iter().filter(|pid| !still_running.contains(pid));
+            ended.map(|pid| (*pid, why_the_turn_ended(*pid, rota, after.as_ref(), jobs))).collect()
+        };
+        let settled = start + SETTLES_AFTER_HOLDING;
+        let all_busy = jobs(&[10, 11], &[12]);
+        assert_eq!(ends(&two_run, &all_busy, Memory::Short, settled), [(11, "narrowed")]);
+        let one_is_cold = Jobs { cold: BTreeSet::from([11]), ..jobs(&[10, 11], &[12]) };
+        assert_eq!(ends(&two_run, &one_is_cold, Memory::Short, settled), [(11, "cold")]);
+        let nobody_waits = Rota { running_at_once: 2, ..Rota::starting(&[10, 11], start) };
+        let both_run = jobs(&[10, 11], &[]);
+        assert_eq!(
+            ends(&nobody_waits, &both_run, Memory::Roomy, settled),
+            [(10, "memory_has_room"), (11, "memory_has_room")]
+        );
     }
 
     #[test]

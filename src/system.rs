@@ -305,16 +305,12 @@ impl Probe {
     }
 
     pub fn idle_pids(&self, config: &Config) -> HashSet<u32> {
-        self.pids_idle_for(config.agent_idle())
+        self.idle_times().into_iter().filter(|(_, idle)| *idle >= config.agent_idle()).map(|(pid, _)| pid).collect()
     }
 
-    pub fn pids_idle_for(&self, at_least: Duration) -> HashSet<u32> {
+    pub fn idle_times(&self) -> HashMap<u32, Duration> {
         let now = Instant::now();
-        self.tracked
-            .iter()
-            .filter(|(_, tracked)| tracked.streak.idle_for(now).is_some_and(|idle| idle >= at_least))
-            .map(|(pid, _)| *pid)
-            .collect()
+        self.tracked.iter().filter_map(|(pid, tracked)| Some((*pid, tracked.streak.idle_for(now)?))).collect()
     }
 
     pub fn active_pids(&self) -> HashSet<u32> {

@@ -17,7 +17,7 @@ A whole day is about 5 MB of JSON, too much to read. Ask `pgd log` the question 
 
 A field or event that no line in the window has gets named on stderr, with the closest one that does exist. To see an event's fields, print one: `pgd log --event turns_ended --limit 1`.
 
-Each line is one object with `time` (RFC 3339, local offset, milliseconds) and `event`. Every event that also reaches the readable log carries its sentence as `message`. `sample` has no `message`.
+Each line is one object with `time` (RFC 3339, local offset, milliseconds) and `event`. Every event that also reaches the readable log carries its sentence as `message`. `sample` and `turn_taken` have no `message`.
 
 Every line from a dry run (`--dry-run`) carries `"dry_run": true`: nothing it describes was done to any process, even where the `message` reads as if it was. A dry run beside the installed guard reads the system the installed guard shapes, so processes it finds in background mode or held were put there by the installed guard, not by the dry run. To try a build or a config without touching the user's, give it a scratch home and a log file: `mkdir -p $S/home/.config/pressure-guard && cp my.toml $S/home/.config/pressure-guard/config.toml && HOME=$S/home ./target/release/pressure-guard --dry-run > $S/dry.log &`, then read it with `pgd summary --file $S/dry.jsonl` or `log --file $S/dry.jsonl --brief`, and stop it with `kill %1`.
 
@@ -51,7 +51,7 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 | `agent_work.processes` | every process counted as agent work |
 | `agent_work.idle` | of those, idle for `agent_idle_seconds` |
 | `agent_work.in_background` | agent processes held in Darwin background mode |
-| `agent_work.taking_their_turn`, `agent_work.waiting_their_turn` | pids running and held (`SIGSTOP`) while jobs take turns |
+| `agent_work.taking_their_turn`, `agent_work.waiting_their_turn` | pids running and held (`SIGSTOP`) while jobs take turns. While a runner pauses, the job borrowing its turn counts as running too |
 | `services_slowed` | pids of macOS's own services in background priority |
 
 `user_wait` is the measure the rest exists to keep flat. Pressure levels, free memory and the repack rate only predict it. For now it is only recorded: no decision reads it, so a high `user_wait` never triggers an action by itself.
@@ -75,7 +75,8 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 | `turns_resized` | the number running at once changed | `memory_pressure`, `repacked_mb_per_second`, `swapped`, `running[]`, `waiting[]`, `left_running[]` |
 | `turns_ended` | memory has room again | `after_seconds`, `jobs[]` (every job the rota saw, longest held first: `{pid, name, held_seconds, peak_footprint_mb, peak_resident_mb, ended_while_held}`). A resident floor above a job's `peak_resident_mb` would never have held it |
 | `turn_job_ended` | a held job exited before its turn came. A stopped process cannot run, so something else ended it (a `SIGKILL`, often a timeout in whatever started it): the job did not run to its end | `pid`, `name`, `held_seconds` (in all, this rota), `peak_footprint_mb`, `peak_resident_mb` |
-| | | Turn events fire only when turns start, end, or change how many run at once. Jobs that join the queue in between (only while memory is short) show only in each sample's `agent_work.waiting_their_turn`, so a sample can list more jobs waiting than the last turn event did |
+| `turn_taken` | one job's turn ended; one line per turn, JSON log only | `pid`, `name`, `waited_seconds` (held since its previous turn; 0 for a job that ran from the start), `ran_seconds` (a `quiet` turn includes its 3 idle seconds), `resident_mb_at_start` (after a wait, what the hold left in RAM), `resident_mb_at_end` (as last seen), `lent` (it began on a pausing runner's turn), `ended`: `exited`, `quiet` (idle 3 s, left the rota), `turn_over` (held for the next), `narrowed` (held because the shortage lasts), `lender_woke` (a borrower held again), `cold` (runs on: too little in RAM to be worth holding), `memory_has_room` (the rota ended) |
+| | | `turns_started`, `turns_resized` and `turns_ended` fire only when turns start, end, or change how many run at once. Jobs that join the queue in between (only while memory is short) show only in each sample's `agent_work.waiting_their_turn`, so a sample can list more jobs waiting than the last of them did |
 | `turns_recovered` | start-up resumed jobs a previous run left held | `resumed` |
 | `service_slowed` | a macOS service went to background priority | `pid`, `name`, `cpu_percent`, `reason` (`runaway`, `stress`, `still_cooling`), `because` |
 | `service_restored` | it was released | `pid`, `name`, `slowed_seconds` |
@@ -109,6 +110,12 @@ Which programs are held most often:
 
 ```sh
 pgd log --since 1d --event turns_ended --each jobs --group-by jobs.name --limit 10
+```
+
+Why turns end, and how long jobs waited and ran for each reason:
+
+```sh
+pgd log --since 1d --event turn_taken --group-by ended --stats waited_seconds,ran_seconds,resident_mb_at_end
 ```
 
 Which new agents went longest without their nice level:
