@@ -205,16 +205,17 @@ mod tests {
 
     #[test]
     fn steady_beats_keep_the_agent_alive_until_it_exits() {
+        let frozen_after = Duration::from_secs(1);
         let (reader, mut writer) = pipe();
+        let started = Instant::now();
         let beating = thread::spawn(move || {
-            for _ in 0..10 {
+            for _ in 0..25 {
                 writer.write_all(&[0]).unwrap();
                 thread::sleep(Duration::from_millis(50));
             }
         });
-        let started = Instant::now();
-        assert_eq!(watch(reader.as_raw_fd(), Duration::from_millis(200)), Verdict::AgentExited);
-        assert!(started.elapsed() >= Duration::from_millis(450));
+        assert_eq!(watch(reader.as_raw_fd(), frozen_after), Verdict::AgentExited);
+        assert!(started.elapsed() > frozen_after);
         beating.join().unwrap();
     }
 

@@ -1168,6 +1168,13 @@ mod tests {
     }
 
     #[test]
+    fn apple_silicon_ticks_convert_to_real_time_on_any_mac() {
+        let apple_silicon = MachTimebase { numer: 125, denom: 3 };
+        let probe = Probe { timebase: apple_silicon, ..Probe::new() };
+        assert_eq!(probe.ticks_to_duration(24_000_000), Duration::from_secs(1));
+    }
+
+    #[test]
     fn process_table_includes_parent_links_up_to_launchd() {
         let table = process_table();
         let own = table[&std::process::id()];

@@ -111,7 +111,11 @@ mod tests {
     #[test]
     fn taking_the_readings_starts_a_fresh_window() {
         let probe = LatenessProbe::start();
-        std::thread::sleep(WAKE_EVERY * 4);
+        let started = Instant::now();
+        while probe.window.lock().unwrap().wake_ups < 2 {
+            assert!(started.elapsed() < Duration::from_secs(10), "the probe never woke up twice");
+            std::thread::sleep(WAKE_EVERY);
+        }
         assert!(probe.take().wake_ups >= 2);
         assert!(probe.take().wake_ups <= 1);
     }

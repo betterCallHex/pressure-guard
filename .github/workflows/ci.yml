@@ -2,18 +2,36 @@ name: CI
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 concurrency:
-  group: ci-${{ github.head_ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  test:
-    runs-on: macos-latest
+  clippy:
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup component add clippy
+      - uses: actions/checkout@v7
+      - run: rustup component add clippy && rustup target add aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets --locked -- -D warnings
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --all-targets --locked --target aarch64-apple-darwin -- -D warnings
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pull requests skip the arm64 pool, which leaves jobs waiting 5 to 15 minutes: https://github.com/orgs/community/discussions/211885
+        runner: ${{ fromJSON(github.event_name == 'push' && '["macos-15-intel", "macos-latest"]' || '["macos-15-intel"]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked
