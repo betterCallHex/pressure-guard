@@ -176,6 +176,7 @@ impl Agent {
         let stage = Instant::now();
         let user_wait = self.user_wait(&work);
         let user_wait_ms = elapsed_ms(stage);
+        let agent_memory = self.probe.memory_held_by(&work.everything);
         record(
             "sample",
             json!({
@@ -201,6 +202,7 @@ impl Agent {
                     "repacked_mb_per_second": snapshot.repacked_megabytes_per_second.round(),
                     "thrashing": snapshot.is_thrashing(&self.config),
                     "swapped": snapshot.swapping,
+                    "swapped_since_last_scan": self.probe.swapping_since_last_scan(),
                     "swap_used_mb": system::swap_used_megabytes(),
                 },
                 "disk_free_gb": system::disk_free_gigabytes(),
@@ -213,9 +215,12 @@ impl Agent {
                     "agents": work.agents.len(),
                     "processes": work.everything.len(),
                     "idle": idle_agent_work,
+                    "footprint_mb": agent_memory.footprint_bytes >> 20,
+                    "resident_mb": agent_memory.resident_bytes >> 20,
                     "in_background": self.housekeeper.in_background(),
                     "taking_their_turn": self.turns.taking_their_turn(),
                     "waiting_their_turn": self.turns.waiting_their_turn(),
+                    "left_running_mb": self.turns.left_running_bytes() >> 20,
                 },
                 "services_slowed": self.enforcer.throttled(),
             }),

@@ -53,7 +53,7 @@ impl Housekeeper {
         }
         let still_cooling = self.last_heated.is_some_and(|at| now - at < config.agent_release_after());
         let user_cores_busy = snapshot.user_cores_saturated();
-        let all_work_yields = still_cooling || user_cores_busy || snapshot.is_thrashing(config);
+        let all_work_yields = still_cooling || user_cores_busy || config.is_spilling(snapshot.swapping);
         let next = next_mode(self.mode, pressure, self.calm_since.map(|since| now - since), config.agent_release_after(), now);
         let background = match (next, user_cores_busy) {
             (Mode::FullSpeed, false) => Vec::new(),
@@ -371,6 +371,18 @@ mod tests {
         let while_thrashing = housekeeper.in_background();
         housekeeper.tend(&busy, &tight(), &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &config);
         assert_eq!((while_thrashing, housekeeper.in_background()), (2, 0));
+    }
+
+    #[test]
+    fn memory_spilling_to_swap_below_the_thrashing_rate_moves_busy_agent_work_only_while_it_spills() {
+        let mut housekeeper = Housekeeper::new(true);
+        let busy = work(&[10, 11]);
+        let config = Config::default();
+        let spilling = Snapshot { swapping: Swapping { in_mb_per_second: 0.0, out_mb_per_second: 145.0 }, ..tight() };
+        housekeeper.tend(&busy, &spilling, &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &config);
+        let while_spilling = housekeeper.in_background();
+        housekeeper.tend(&busy, &tight(), &HashSet::new(), &BTreeSet::new(), &BTreeSet::new(), &config);
+        assert_eq!((while_spilling, housekeeper.in_background()), (2, 0));
     }
 
     #[test]

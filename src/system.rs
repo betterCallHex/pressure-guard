@@ -109,6 +109,8 @@ pub struct Probe {
     memory_counters: Option<MemoryCounters>,
     repacked_megabytes_per_second: f64,
     swapping: Swapping,
+    memory_counters_at_last_scan: Option<MemoryCounters>,
+    swapping_since_last_scan: Swapping,
     page_bytes: u64,
 }
 
@@ -239,6 +241,8 @@ impl Probe {
             memory_counters: None,
             repacked_megabytes_per_second: 0.0,
             swapping: Swapping::default(),
+            memory_counters_at_last_scan: None,
+            swapping_since_last_scan: Swapping::default(),
             page_bytes: sysctl_number(c"hw.pagesize").and_then(|bytes| u64::try_from(bytes).ok()).unwrap_or(0),
         }
     }
@@ -274,6 +278,7 @@ impl Probe {
         let stage = Instant::now();
         let repacked_megabytes_per_second = self.repacked_megabytes_per_second();
         let swapping = self.swapping();
+        self.measure_swapping_since_last_scan(memory_counters(self.host, Instant::now()));
         let snapshot = Snapshot {
             memory: memory_pressure(config.early_memory_free_percent, config.is_thrashing(repacked_megabytes_per_second, swapping)),
             repacked_megabytes_per_second,
@@ -339,6 +344,23 @@ impl Probe {
 
     pub fn swapping(&self) -> Swapping {
         self.swapping
+    }
+
+    fn measure_swapping_since_last_scan(&mut self, current: Option<MemoryCounters>) {
+        let previous = std::mem::replace(&mut self.memory_counters_at_last_scan, current);
+        self.swapping_since_last_scan =
+            previous.zip(current).map(|(before, after)| swapping(before, after, self.page_bytes)).unwrap_or_default();
+    }
+
+    pub fn swapping_since_last_scan(&self) -> Swapping {
+        self.swapping_since_last_scan
+    }
+
+    pub fn memory_held_by(&self, pids: &[u32]) -> MemoryUse {
+        pids.iter().filter_map(|pid| self.tracked.get(pid)).fold(MemoryUse::default(), |total, tracked| MemoryUse {
+            footprint_bytes: total.footprint_bytes + tracked.memory.footprint_bytes,
+            resident_bytes: total.resident_bytes + tracked.memory.resident_bytes,
+        })
     }
 
     pub fn busiest(&self, agent_work: &[u32]) -> Vec<BusyProcess> {
@@ -1427,6 +1449,32 @@ mod tests {
         let after = MemoryCounters { swapped_in_pages: 12_800, swapped_out_pages: 640, ..after };
         assert_eq!(swapping(before, after, 16384), Swapping { in_mb_per_second: 100.0, out_mb_per_second: 5.0 });
         assert_eq!(swapping(before, before, 16384), Swapping::default());
+    }
+
+    #[test]
+    fn swapping_since_the_last_scan_covers_the_whole_scan_interval_however_often_the_watcher_reads_in_between() {
+        let (last_scan, this_scan) = compressor_after(5, 0, 0);
+        let this_scan = MemoryCounters { swapped_in_pages: 32_000, ..this_scan };
+        let watched_a_second_ago = MemoryCounters { read_at: this_scan.read_at - Duration::from_secs(1), ..this_scan };
+        let mut probe = Probe { page_bytes: 16384, ..Probe::new() };
+        probe.measure_swapping_since_last_scan(Some(last_scan));
+        probe.memory_counters = Some(watched_a_second_ago);
+        probe.measure_swapping_since_last_scan(Some(this_scan));
+        assert_eq!(probe.swapping_since_last_scan(), Swapping { in_mb_per_second: 100.0, out_mb_per_second: 0.0 });
+    }
+
+    #[test]
+    fn memory_held_by_agent_work_adds_up_only_the_processes_named() {
+        let mut probe = Probe::new();
+        probe.sample(&Config::default(), &BTreeSet::new());
+        let [first, second]: [u32; 2] = probe.tracked.keys().copied().take(2).collect::<Vec<_>>().try_into().unwrap();
+        let [one, other] = [first, second].map(|pid| probe.tracked[&pid].memory);
+        let together = MemoryUse {
+            footprint_bytes: one.footprint_bytes + other.footprint_bytes,
+            resident_bytes: one.resident_bytes + other.resident_bytes,
+        };
+        assert_eq!(probe.memory_held_by(&[first, second]), together);
+        assert_eq!(probe.memory_held_by(&[]), MemoryUse::default());
     }
 
     #[test]
