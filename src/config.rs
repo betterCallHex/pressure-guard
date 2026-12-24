@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 
 const SPILLING_TO_SWAP_MEGABYTES_PER_SECOND: f64 = 10.0;
 const COLD_DIVISOR: u64 = 2;
+const SMALLEST_JOBS_BESIDE_THE_ROTA: u64 = 8;
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -138,6 +139,10 @@ impl Config {
 
     pub fn takes_turns_from(&self, footprint_bytes: u64) -> bool {
         footprint_bytes >= self.turn_megabytes << 20
+    }
+
+    pub fn may_run_beside_the_rota(&self, footprint_bytes_together: u64) -> bool {
+        footprint_bytes_together <= (self.turn_megabytes << 20) * SMALLEST_JOBS_BESIDE_THE_ROTA
     }
 
     pub fn is_cold(&self, memory: MemoryUse) -> bool {

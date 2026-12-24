@@ -19,6 +19,7 @@ pub struct Turns {
     held: BTreeSet<u32>,
     resumed_at: BTreeMap<u32, Instant>,
     short: bool,
+    left_running_bytes: u64,
     ledger: Ledger,
 }
 
@@ -95,6 +96,7 @@ impl Turns {
             held: BTreeSet::new(),
             resumed_at: BTreeMap::new(),
             short: false,
+            left_running_bytes: 0,
             ledger: Ledger::default(),
         }
     }
@@ -145,8 +147,8 @@ impl Turns {
         if let Some(rota) = &after {
             self.ledger.start_turns(rota, now);
         }
-        let left_running: Vec<BusyJob> =
-            busy.into_iter().filter(|job| config.is_cold(job.memory) && !queue.contains(&job.pid)).collect();
+        let left_running: Vec<BusyJob> = busy.into_iter().filter(|job| !queue.contains(&job.pid)).collect();
+        self.left_running_bytes = left_running.iter().map(|job| job.memory.footprint_bytes).sum();
         announce(before.as_ref(), after.as_ref(), &left_running, snapshot, probe, turn, &self.ledger);
         self.hold_only(after.as_ref().map(|rota| rota.waiting().iter().copied().collect()).unwrap_or_default());
         self.rota = after;
@@ -159,7 +161,12 @@ impl Turns {
         self.hold_only(BTreeSet::new());
         self.resumed_at.clear();
         self.rota = None;
+        self.left_running_bytes = 0;
         self.ledger = Ledger::default();
+    }
+
+    pub fn left_running_bytes(&self) -> u64 {
+        self.left_running_bytes
     }
 
     pub fn taking_their_turn(&self) -> BTreeSet<u32> {
@@ -367,13 +374,29 @@ fn heavy_jobs(busy: &[BusyJob], in_rota: &BTreeSet<u32>, config: &Config) -> Vec
         .map(|job| (job.memory.footprint_bytes, job.pid))
         .collect();
     jobs.sort_by(|left, right| right.cmp(left));
-    heaviest_that_suffice(&jobs, config).iter().map(|(_, pid)| *pid).collect()
+    heaviest_that_suffice(&jobs, in_rota, config).iter().map(|(_, pid)| *pid).collect()
 }
 
-fn heaviest_that_suffice<'a>(heaviest_first: &'a [(u64, u32)], config: &Config) -> &'a [(u64, u32)] {
+fn heaviest_that_suffice<'a>(
+    heaviest_first: &'a [(u64, u32)],
+    in_rota: &BTreeSet<u32>,
+    config: &Config,
+) -> &'a [(u64, u32)] {
     let far_heavier =
         heaviest_first.partition_point(|(footprint, _)| config.takes_turns_from(footprint / FAR_HEAVIER_THAN_THE_LIGHTEST));
-    if far_heavier > 1 { &heaviest_first[..far_heavier] } else { heaviest_first }
+    if far_heavier < 2 {
+        return heaviest_first;
+    }
+    let mut beside_the_rota = 0;
+    let left_running = heaviest_first[far_heavier..]
+        .iter()
+        .rev()
+        .take_while(|(footprint, pid)| {
+            beside_the_rota += if in_rota.contains(pid) { 0 } else { *footprint };
+            config.may_run_beside_the_rota(beside_the_rota)
+        })
+        .count();
+    &heaviest_first[..heaviest_first.len() - left_running]
 }
 
 fn memory_reading(snapshot: &Snapshot, config: &Config) -> Memory {
@@ -661,12 +684,34 @@ mod tests {
         let config = Config::default();
         let taking_turns = |megabytes: &[u64]| {
             let jobs: Vec<(u64, u32)> = megabytes.iter().zip(10..).map(|(size, pid)| (size << 20, pid)).collect();
-            heaviest_that_suffice(&jobs, &config).len()
+            heaviest_that_suffice(&jobs, &BTreeSet::new(), &config).len()
         };
         assert_eq!(taking_turns(&[1900, 512, 511, 300, 270]), 2);
         assert_eq!(taking_turns(&[1900, 511, 300, 270]), 4);
         assert_eq!(taking_turns(&[400, 300, 270]), 3);
         assert_eq!(taking_turns(&[]), 0);
+    }
+
+    fn two_dev_servers_beside_fourteen_type_checks() -> Vec<BusyJob> {
+        let dev_servers = [(10, using(1400, 900)), (11, using(1200, 900))];
+        let type_checks = (20..34).map(|pid| (pid, using(490, 490)));
+        dev_servers.into_iter().chain(type_checks).map(|(pid, memory)| BusyJob { pid, memory }).collect()
+    }
+
+    #[test]
+    fn lighter_jobs_run_beside_the_rota_only_while_they_hold_2_gigabytes_or_less_together() {
+        let busy = two_dev_servers_beside_fourteen_type_checks();
+        let queued = heavy_jobs(&busy, &BTreeSet::new(), &Config::default());
+        let left_running: Vec<u32> = busy.iter().map(|job| job.pid).filter(|pid| !queued.contains(pid)).collect();
+        assert_eq!(left_running, [20, 21, 22, 23]);
+    }
+
+    #[test]
+    fn lighter_jobs_already_in_the_rota_do_not_count_among_those_running_beside_it() {
+        let busy = two_dev_servers_beside_fourteen_type_checks();
+        let in_rota: BTreeSet<u32> = [10, 11].into_iter().chain(20..30).collect();
+        let queued = heavy_jobs(&busy, &in_rota, &Config::default());
+        assert!((30..34).all(|pid| !queued.contains(&pid)), "{queued:?}");
     }
 
     #[test]
