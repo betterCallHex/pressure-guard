@@ -76,20 +76,30 @@ fn main() -> ExitCode {
             }
         },
         ["summary", query @ ..] => {
-            match cli::LogQuery::parse_summary(query, jiff::Timestamp::now()).and_then(|query| cli::summary(&query)) {
-                Ok(report) => {
-                    println!("{report}");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("{}", named(&error));
-                    ExitCode::FAILURE
-                }
-            }
+            let query = cli::LogQuery::parse_window("summary", query, jiff::Timestamp::now());
+            print_report(query.and_then(|query| cli::summary(&query)), named)
+        }
+        ["replay", query @ ..] => {
+            let query = cli::LogQuery::parse_window("replay", query, jiff::Timestamp::now());
+            let replayed = Config::load().and_then(|config| cli::replay(&query?, &config));
+            print_report(replayed, named)
         }
         ["watchdog"] => watchdog::run(),
         unknown => {
             eprintln!("{}", named(&cli::unknown_command(unknown)));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_report(report: Result<String, String>, named: impl Fn(&str) -> String) -> ExitCode {
+    match report {
+        Ok(report) => {
+            println!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{}", named(&error));
             ExitCode::FAILURE
         }
     }

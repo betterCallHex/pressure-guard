@@ -33,6 +33,10 @@ impl Stress {
             Stress::Critical => "critical",
         }
     }
+
+    pub fn from_label(label: &str) -> Stress {
+        [Stress::Elevated, Stress::Critical].into_iter().find(|stress| stress.label() == label).unwrap_or(Stress::Calm)
+    }
 }
 
 #[derive(Debug, Clone)]
