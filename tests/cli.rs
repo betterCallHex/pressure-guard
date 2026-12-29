@@ -9,7 +9,7 @@ fn help_lists_every_command_and_exits_cleanly() {
     let output = pressure_guard(&["--help"]);
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
-    for command in ["status", "agents", "log", "--since", "--event", "--file", "--version"] {
+    for command in ["status", "agents", "log", "summary", "replay", "--since", "--event", "--file", "--version"] {
         assert!(help.contains(command), "{command} missing from {help}");
     }
     let typo = pressure_guard(&["stauts"]);

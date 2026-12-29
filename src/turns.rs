@@ -1,3 +1,5 @@
+pub mod replay;
+
 use crate::config::Config;
 use crate::system::{self, AgentWork, MemoryUse, Probe, Snapshot, Stress};
 use crate::friendly_duration;
@@ -9,6 +11,7 @@ use std::time::{Duration, Instant};
 const QUIET_RUNNER_LENDS_ITS_TURN_AFTER: Duration = Duration::from_millis(900);
 const QUIET_RUNNER_LOSES_ITS_TURN_AFTER: Duration = Duration::from_secs(3);
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
+const EVERYONE_WAITING_GETS_A_TURN_WITHIN: Duration = Duration::from_secs(20);
 const SETTLES_AFTER_HOLDING: Duration = Duration::from_secs(3);
 const TURNS_TO_SETTLE_AFTER_RESUMING: u32 = 3;
 const FAR_HEAVIER_THAN_THE_LIGHTEST: u64 = 2;
@@ -514,13 +517,18 @@ impl Rota {
             self.turn_started = now;
             return;
         }
-        if now - self.turn_started < turn {
+        if now - self.turn_started < self.turn_length(turn) {
             return;
         }
         let had_their_turn: Vec<u32> = self.queue.drain(..self.running_at_once).collect();
         self.queue.extend(had_their_turn.into_iter().filter(|pid| !jobs.gone_quiet.contains(pid)));
         self.turn_started = now;
         self.settled_from = now + settling_time(turn);
+    }
+
+    fn turn_length(&self, longest: Duration) -> Duration {
+        let turns_until_the_last_in_line = self.waiting().len().div_ceil(self.running_at_once) as u32;
+        (EVERYONE_WAITING_GETS_A_TURN_WITHIN / turns_until_the_last_in_line).clamp(settling_time(longest), longest)
     }
 
     fn let_cold_jobs_run(&mut self, jobs: &Jobs) {
@@ -554,7 +562,7 @@ fn announce(
         (None, Some(rota)) => log(
             "turns_started",
             &format!(
-                "memory is short ({}): memory-heavy agent jobs take turns, {} of {} at a time for {} each, so the \
+                "memory is short ({}): memory-heavy agent jobs take turns, {} of {} at a time for up to {} each, so the \
                  Mac stops swapping; every job still runs to the end",
                 shortage(snapshot),
                 rota.running_at_once.min(rota.queue.len()),
@@ -841,6 +849,27 @@ mod tests {
         assert_eq!(ran[..10], [10; 10]);
         assert_eq!(ran[10..20], [11; 10]);
         assert_eq!(ran[20..], [12; 10]);
+    }
+
+    fn longest_pause(queued: &[u32], running_at_once: usize) -> u64 {
+        let start = Instant::now();
+        let turn = Duration::from_secs(30);
+        let mut rota = Rota { running_at_once, ..Rota::starting(queued, start) };
+        let mut paused_for: BTreeMap<u32, Duration> = BTreeMap::new();
+        let mut longest = Duration::ZERO;
+        for second in 0..300 {
+            let held = held_by(&rota);
+            paused_for = held.iter().map(|pid| (*pid, paused_for.get(pid).map_or(Duration::ZERO, |paused| *paused + SCAN_INTERVAL))).collect();
+            longest = longest.max(paused_for.values().max().copied().unwrap_or_default());
+            let busy: Vec<u32> = queued.iter().copied().filter(|pid| !held.contains(pid)).collect();
+            rota = next_rota(Some(rota), &jobs(&busy, &held), Memory::Churning, turn, start + Duration::from_secs(second)).unwrap();
+        }
+        longest.as_secs()
+    }
+
+    #[test]
+    fn no_job_stays_paused_long_enough_to_miss_a_30_second_test_timeout_while_twice_as_many_wait_as_run() {
+        assert_eq!([longest_pause(&[10, 11], 1), longest_pause(&[10, 11, 12], 1), longest_pause(&[10, 11, 12, 13, 14, 15], 2)], [20, 20, 20]);
     }
 
     #[test]

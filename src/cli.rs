@@ -36,13 +36,15 @@ usage: pressure-guard <command>
       --follow     keep printing new lines as the guard writes them, across rollovers
   summary        a window's review in seven lines: memory, turns, heat, user wait, the guard's own cost
                  takes --since, --until and --file as log does; the whole log without them
+  replay         runs this build's rule for turns over the logged readings: how many pauses, how many over
+                 30 s, and the longest, beside what was logged. Takes --since, --until and --file as log does
   --version, -V  print the version
   --help, help   print this help
 
 Installed under two names: pgd is the short one.
 Fields and recipes for the JSON log: docs/agents/logs.md";
 
-const COMMANDS: [&str; 9] = ["run", "--dry-run", "status", "agents", "log", "summary", "--version", "--help", "help"];
+const COMMANDS: [&str; 10] = ["run", "--dry-run", "status", "agents", "log", "summary", "replay", "--version", "--help", "help"];
 const LOG_FLAGS: [&str; 13] = [
     "--since", "--until", "--event", "--file", "--where", "--each", "--fields", "--brief", "--sort", "--limit", "--stats", "--group-by", "--follow",
 ];
@@ -96,10 +98,10 @@ pub struct LogQuery {
 }
 
 impl LogQuery {
-    pub fn parse_summary(arguments: &[&str], now: Timestamp) -> Result<LogQuery, String> {
+    pub fn parse_window(command: &str, arguments: &[&str], now: Timestamp) -> Result<LogQuery, String> {
         let query = LogQuery::parse(arguments, now)?;
         if query.follow || !query.events.is_empty() || query.shape != Shape::default() {
-            return Err(format!("summary takes --since, --until and --file only.\n{SEE_HELP}"));
+            return Err(format!("{command} takes --since, --until and --file only.\n{SEE_HELP}"));
         }
         Ok(query)
     }
@@ -233,6 +235,15 @@ pub fn summary(query: &LogQuery) -> Result<String, String> {
         summary.add(&line);
     }
     Ok(summary.report())
+}
+
+pub fn replay(query: &LogQuery, config: &Config) -> Result<String, String> {
+    let journal = query.journal()?;
+    let mut replay = crate::turns::replay::Replay::new(config);
+    for line in journal::lines(&journal).filter(|line| query.keeps(line)) {
+        replay.add(&line);
+    }
+    Ok(replay.report())
 }
 
 const NO_JOURNAL: &str =
