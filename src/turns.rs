@@ -21,6 +21,12 @@ pub struct Turns {
     short: bool,
     left_running_bytes: u64,
     ledger: Ledger,
+    last_waits: Option<Waits>,
+}
+
+struct Waits {
+    ended: Instant,
+    held: BTreeMap<u32, Duration>,
 }
 
 #[derive(Debug, Default)]
@@ -75,6 +81,7 @@ struct Jobs {
     pausing: BTreeSet<u32>,
     gone_quiet: BTreeSet<u32>,
     cold: BTreeSet<u32>,
+    just_waited: BTreeMap<u32, Duration>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -98,6 +105,7 @@ impl Turns {
             short: false,
             left_running_bytes: 0,
             ledger: Ledger::default(),
+            last_waits: None,
         }
     }
 
@@ -134,6 +142,7 @@ impl Turns {
             pausing: self.quiet_runners(&activity.idle_for, QUIET_RUNNER_LENDS_ITS_TURN_AFTER, now),
             gone_quiet: self.quiet_runners(&activity.idle_for, QUIET_RUNNER_LOSES_ITS_TURN_AFTER, now),
             cold: self.cold_runners(&in_rota, |pid| probe.memory_use(pid), settling_time(turn), now, config),
+            just_waited: self.waits_ended_within(turn, now),
         };
         let after = next_rota(before.clone(), &jobs, memory, turn, now);
         let queue = after.as_ref().map_or(&[][..], |rota| &rota.queue);
@@ -162,7 +171,11 @@ impl Turns {
         self.resumed_at.clear();
         self.rota = None;
         self.left_running_bytes = 0;
-        self.ledger = Ledger::default();
+        let ledger = std::mem::take(&mut self.ledger);
+        if !ledger.jobs.is_empty() {
+            let held = ledger.jobs.into_iter().map(|(pid, job)| (pid, job.held)).filter(|(_, held)| !held.is_zero());
+            self.last_waits = Some(Waits { ended: Instant::now(), held: held.collect() });
+        }
     }
 
     pub fn left_running_bytes(&self) -> u64 {
@@ -179,6 +192,14 @@ impl Turns {
 
     pub fn scan_interval(&self) -> Option<Duration> {
         (self.short || self.rota.is_some()).then_some(SCAN_INTERVAL)
+    }
+
+    fn waits_ended_within(&self, window: Duration, now: Instant) -> BTreeMap<u32, Duration> {
+        self.last_waits
+            .iter()
+            .filter(|waits| now.saturating_duration_since(waits.ended) < window)
+            .flat_map(|waits| waits.held.clone())
+            .collect()
     }
 
     fn ended_while_held(&self) -> Vec<u32> {
@@ -412,7 +433,7 @@ fn memory_reading(snapshot: &Snapshot, config: &Config) -> Memory {
 fn next_rota(rota: Option<Rota>, jobs: &Jobs, memory: Memory, turn: Duration, now: Instant) -> Option<Rota> {
     let short = memory == Memory::Short;
     let Some(mut rota) = rota else {
-        return (short && jobs.heavy.len() > 1).then(|| Rota::starting(&jobs.heavy, now));
+        return (short && jobs.heavy.len() > 1).then(|| Rota::starting(&longest_waiters_first(jobs), now));
     };
     rota.queue = rota.queue_with(jobs, short);
     rota.lent = 0;
@@ -431,11 +452,17 @@ fn next_rota(rota: Option<Rota>, jobs: &Jobs, memory: Memory, turn: Duration, no
     Some(rota)
 }
 
+fn longest_waiters_first(jobs: &Jobs) -> Vec<u32> {
+    let mut queue = jobs.heavy.clone();
+    queue.sort_by_key(|pid| std::cmp::Reverse(jobs.just_waited.get(pid).copied().unwrap_or_default()));
+    queue
+}
+
 impl Rota {
-    fn starting(heaviest_first: &[u32], now: Instant) -> Rota {
+    fn starting(queue: &[u32], now: Instant) -> Rota {
         Rota {
-            queue: heaviest_first.to_vec(),
-            running_at_once: half(heaviest_first.len()),
+            queue: queue.to_vec(),
+            running_at_once: half(queue.len()),
             lent: 0,
             since: now,
             turn_started: now,
@@ -657,6 +684,7 @@ mod tests {
             pausing: BTreeSet::new(),
             gone_quiet: BTreeSet::new(),
             cold: BTreeSet::new(),
+            just_waited: BTreeMap::new(),
         }
     }
 
@@ -677,6 +705,29 @@ mod tests {
     fn a_shortage_lets_half_the_heavy_jobs_run_and_holds_the_lighter_half() {
         let rota = next_rota(None, &jobs(&[10, 11, 12, 13], &[]), Memory::Short, TURN, Instant::now()).unwrap();
         assert_eq!((rota.running_at_once, held_by(&rota)), (2, vec![12, 13]));
+    }
+
+    #[test]
+    fn when_turns_start_again_soon_those_that_waited_longest_run_first() {
+        let waited = [(12, 5), (13, 9)].map(|(pid, seconds)| (pid, Duration::from_secs(seconds)));
+        let restarted = Jobs { just_waited: BTreeMap::from(waited), ..jobs(&[10, 11, 12, 13], &[]) };
+        let rota = next_rota(None, &restarted, Memory::Short, TURN, Instant::now()).unwrap();
+        assert_eq!((rota.running(), rota.waiting()), (&[13, 12][..], &[10, 11][..]));
+    }
+
+    #[test]
+    fn waits_are_remembered_for_one_turn_after_turns_end_through_the_calm_scans_between() {
+        let start = Instant::now();
+        let mut turns = Turns::new(true);
+        let name = |pid: u32| format!("job {pid}");
+        turns.ledger.record(&[10, 11], &BTreeSet::from([11]), start, name, |_| None);
+        turns.ledger.record(&[10, 11], &BTreeSet::from([11]), start + Duration::from_secs(8), name, |_| None);
+        turns.stop();
+        turns.stop();
+        let ended = Instant::now();
+        let after = |seconds| turns.waits_ended_within(TURN, ended + Duration::from_secs(seconds));
+        assert_eq!(after(5), BTreeMap::from([(11, Duration::from_secs(8))]));
+        assert_eq!(after(11), BTreeMap::new());
     }
 
     #[test]
