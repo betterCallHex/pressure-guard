@@ -407,6 +407,10 @@ impl Probe {
         (total, paging)
     }
 
+    pub fn app_executables(&self, agent_work: &[u32]) -> BTreeSet<PathBuf> {
+        self.apps.iter().filter(|pid| !agent_work.contains(pid)).map(|pid| process_path(*pid)).collect()
+    }
+
     fn saturated_clusters(&mut self, config: &Config) -> Vec<String> {
         let current = per_cpu_ticks(self.host);
         self.cluster_busy_percent = cluster_busy_percent(&self.clusters, &self.cpu_ticks, &current);

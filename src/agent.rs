@@ -1,3 +1,4 @@
+use crate::app_code::AppCodeWatch;
 use crate::config::Config;
 use crate::enforcer::Enforcer;
 use crate::housekeeping::Housekeeper;
@@ -21,6 +22,7 @@ pub struct Agent {
     config_modified: Option<SystemTime>,
     probe: Probe,
     lateness: LatenessProbe,
+    app_code: AppCodeWatch,
     enforcer: Enforcer,
     housekeeper: Housekeeper,
     turns: Turns,
@@ -46,6 +48,7 @@ impl Agent {
         config: Config,
         probe: Probe,
         lateness: LatenessProbe,
+        app_code: AppCodeWatch,
         enforcer: Enforcer,
         housekeeper: Housekeeper,
         turns: Turns,
@@ -55,6 +58,7 @@ impl Agent {
             config_modified: Config::modified(),
             probe,
             lateness,
+            app_code,
             enforcer,
             housekeeper,
             turns,
@@ -128,7 +132,7 @@ impl Agent {
 
     pub fn scan(&mut self) {
         let started = Instant::now();
-        self.last_scan = Some(started);
+        let since_last_scan = self.last_scan.replace(started).map_or(Duration::ZERO, |last| started - last);
         let trigger = self.woken_by.take().unwrap_or_else(|| "timer".to_string());
         let stage = Instant::now();
         if Config::modified() != self.config_modified {
@@ -179,6 +183,8 @@ impl Agent {
         let reschedule_ms = elapsed_ms(stage);
         let stage = Instant::now();
         let user_wait = self.user_wait(&work);
+        let app_page_ins = user_wait.app_page_ins_per_second * since_last_scan.as_secs_f64();
+        self.app_code.tend(app_page_ins, || self.probe.app_executables(&work.everything));
         let user_wait_ms = elapsed_ms(stage);
         let agent_memory = self.probe.memory_held_by(&work.everything);
         record(
@@ -406,6 +412,7 @@ mod tests {
             Config { agent_programs: vec![name], agent_nice, ..Config::default() },
             Probe::new(),
             LatenessProbe::start(),
+            AppCodeWatch::start(),
             Enforcer::new(true),
             Housekeeper::new(false),
             Turns::new(true),

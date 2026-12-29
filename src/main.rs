@@ -1,4 +1,5 @@
 mod agent;
+mod app_code;
 mod cli;
 mod config;
 mod disk;
@@ -16,6 +17,7 @@ mod user_wait;
 mod watchdog;
 
 use agent::Agent;
+use app_code::AppCodeWatch;
 use config::Config;
 use enforcer::Enforcer;
 use housekeeping::Housekeeper;
@@ -140,6 +142,7 @@ fn run(dry_run: bool) -> ExitCode {
         config,
         Probe::new(),
         LatenessProbe::start(),
+        AppCodeWatch::start(),
         Enforcer::new(dry_run),
         Housekeeper::new(dry_run),
         Turns::new(dry_run),
