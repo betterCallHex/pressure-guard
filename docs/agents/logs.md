@@ -17,7 +17,7 @@ A whole day is about 5 MB of JSON, too much to read. Ask `pgd log` the question 
 
 A field or event that no line in the window has gets named on stderr, with the closest one that does exist. To see an event's fields, print one: `pgd log --event turns_ended --limit 1`.
 
-Each line is one object with `time` (RFC 3339, local offset, milliseconds) and `event`. Every event that also reaches the readable log carries its sentence as `message`. `sample` and `turn_taken` have no `message`.
+Each line is one object with `time` (RFC 3339, local offset, milliseconds) and `event`. Every event that also reaches the readable log carries its sentence as `message`. `sample`, `turn_taken` and `app_code` have no `message`.
 
 Every line from a dry run (`--dry-run`) carries `"dry_run": true`: nothing it describes was done to any process, even where the `message` reads as if it was. A dry run beside the installed guard reads the system the installed guard shapes, so processes it finds in background mode or held were put there by the installed guard, not by the dry run. To try a build or a config without touching the user's, give it a scratch home and a log file: `mkdir -p $S/home/.config/pressure-guard && cp my.toml $S/home/.config/pressure-guard/config.toml && HOME=$S/home ./target/release/pressure-guard --dry-run > $S/dry.log &`, then read it with `pgd summary --file $S/dry.jsonl` or `log --file $S/dry.jsonl --brief`, and stop it with `kill %1`.
 
@@ -70,6 +70,7 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 | `woken` | an event woke a scan | `reason` |
 | `condition` | the memory, heat or CPU condition changed | `memory_pressure`, `thrashing`, `free_percent`, `repacked_mb_per_second`, `swapped`, `thermal`, `saturated_clusters` |
 | `memory_user` | memory pressure turned critical; one per project, biggest first. Gathered beside the scan, so it can follow that scan's `sample` | `directory`, `bytes`, `programs[{name, bytes, largest_pid, largest_bytes}]`; `largest_pid` matches the program to the pids in samples and turn events |
+| `app_code` | after a scan, at most every 5 s; JSON log only, from its own thread. Which code of the user's open apps left memory and came back: each app's executable and framework binaries of 20 MB and up. macOS's shared system libraries (WebKit, AppKit) are left out: a look at them would cost some 150 ms of CPU against 31 | `seconds` (since the previous look), `app_page_ins_mb` (what the user's apps read from disk or swap in that time), `resident_mb`, `dropped_mb`, `reloaded_mb` (in memory at an earlier look, gone at the last one, back now), `files[{name, resident_mb, dropped_mb, reloaded_mb}]` (those that changed). A page that leaves and returns between two looks shows in neither, and reading ahead brings back pages nobody asked for, so `reloaded_mb` can pass `app_page_ins_mb` |
 | `scan_interval` | the interval changed | `seconds` |
 | `agent_yields` | a new agent got `nice` | `pid`, `name`, `nice`, `niced_after_ms` (how long after its process started; whatever it detached before then escaped the guard). `null` when it already had the level: born with it from the agent that started it, or niced by a previous run. A wrapper that turns into the agent later (`exec`) counts from the wrapper's start |
 | `agent_work_to_background` | the first agent processes entered background mode after none were there; `changed` distinguishes a priority change from work that was already backgrounded | `pressure` (memory and heat only), `scope` (`idle`: only idle work; `all`: heat in the last `agent_release_after_seconds`, or saturated performance cores or memory spilling to swap in this reading), `requested`, `moved`, `changed`, `restored` |
@@ -101,6 +102,13 @@ pgd log --since 1d --event sample --where 'user_wait.wake_up_lateness.over_100_m
 ```
 
 Page-ins can also be file reads. The swap-ins and wake-up lateness in the same row tell which they were.
+
+How much of what the user's apps read back was their own code? Compare the two means, then name the files:
+
+```sh
+pgd log --since 7d --event app_code --where 'app_page_ins_mb>40' --stats app_page_ins_mb,reloaded_mb,dropped_mb
+pgd log --since 7d --event app_code --each files --where 'files.reloaded_mb>0' --group-by files.name --stats files.reloaded_mb
+```
 
 Which jobs waited longest for a turn, and how big they grew:
 
