@@ -5,7 +5,7 @@ use crate::disk;
 use crate::journal::{log, record};
 use crate::newcomers::Newcomers;
 use crate::policy;
-use crate::system::{self, Probe, Snapshot, Stress};
+use crate::system::{self, Probe, Snapshot, Stress, Swapping};
 use crate::turns::{Activity, Turns};
 use crate::user_wait::{LatenessProbe, UserWait};
 use dispatch2::{DispatchRetained, DispatchSource, DispatchTime};
@@ -25,8 +25,7 @@ pub struct Agent {
     housekeeper: Housekeeper,
     turns: Turns,
     newcomers: Newcomers,
-    thrashing: bool,
-    memory: Stress,
+    memory: MemoryReading,
     thermal: Stress,
     condition: String,
     timer: Option<DispatchRetained<DispatchSource>>,
@@ -34,6 +33,12 @@ pub struct Agent {
     timer_off_beat: bool,
     last_scan: Option<Instant>,
     woken_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MemoryReading {
+    pressure: Stress,
+    spilling: bool,
 }
 
 impl Agent {
@@ -54,8 +59,7 @@ impl Agent {
             housekeeper,
             turns,
             newcomers: Newcomers::default(),
-            thrashing: false,
-            memory: Stress::Calm,
+            memory: MemoryReading { pressure: Stress::Calm, spilling: false },
             thermal: Stress::Calm,
             condition: String::new(),
             timer: None,
@@ -108,11 +112,12 @@ impl Agent {
 
     fn watch_memory(&mut self) {
         let repacked_megabytes_per_second = self.probe.repacked_megabytes_per_second();
-        let thrashing = self.config.is_thrashing(repacked_megabytes_per_second, self.probe.swapping());
+        let swapping = self.probe.swapping();
+        let thrashing = self.config.is_thrashing(repacked_megabytes_per_second, swapping);
         let pressure = system::memory_pressure(self.config.early_memory_free_percent, thrashing);
-        let reason = memory_wake_reason(self.thrashing, self.memory, thrashing, pressure);
-        self.thrashing = thrashing;
-        self.memory = pressure;
+        let memory = MemoryReading::new(pressure, swapping, &self.config);
+        let reason = memory.wake_reason_since(self.memory);
+        self.memory = memory;
         let Some(reason) = reason else {
             return;
         };
@@ -134,8 +139,7 @@ impl Agent {
         let stage = Instant::now();
         let (snapshot, probe_timings) = self.probe.sample(&self.config, &throttled);
         let probe_ms = elapsed_ms(stage);
-        self.thrashing = snapshot.is_thrashing(&self.config);
-        self.memory = snapshot.memory;
+        self.memory = MemoryReading::new(snapshot.memory, snapshot.swapping, &self.config);
         self.thermal = snapshot.thermal;
         let stage = Instant::now();
         self.log_condition(&snapshot);
@@ -356,13 +360,19 @@ fn log_biggest_memory_users() {
     }
 }
 
-fn memory_wake_reason(was_thrashing: bool, was_pressure: Stress, thrashing: bool, pressure: Stress) -> Option<&'static str> {
-    if thrashing && !was_thrashing {
-        Some("memory starting to thrash")
-    } else if pressure > was_pressure {
-        Some("a memory pressure change")
-    } else {
-        None
+impl MemoryReading {
+    fn new(pressure: Stress, swapping: Swapping, config: &Config) -> MemoryReading {
+        MemoryReading { pressure, spilling: pressure != Stress::Calm && config.is_spilling(swapping) }
+    }
+
+    fn wake_reason_since(self, earlier: MemoryReading) -> Option<&'static str> {
+        if self.spilling && !earlier.spilling {
+            Some("memory starting to spill to swap")
+        } else if self.pressure > earlier.pressure {
+            Some("a memory pressure change")
+        } else {
+            None
+        }
     }
 }
 
@@ -437,12 +447,26 @@ mod tests {
         assert_eq!(delay_before_scan(Some(Duration::from_secs(5))), Duration::ZERO);
     }
 
+    fn reading(pressure: Stress, out_mb_per_second: f64) -> MemoryReading {
+        MemoryReading::new(pressure, Swapping { in_mb_per_second: 0.0, out_mb_per_second }, &Config::default())
+    }
+
     #[test]
-    fn memory_watcher_wakes_when_thrashing_starts_or_pressure_rises() {
-        assert_eq!(memory_wake_reason(false, Stress::Calm, true, Stress::Elevated), Some("memory starting to thrash"));
-        assert_eq!(memory_wake_reason(false, Stress::Calm, false, Stress::Elevated), Some("a memory pressure change"));
-        assert_eq!(memory_wake_reason(false, Stress::Elevated, false, Stress::Critical), Some("a memory pressure change"));
-        assert_eq!(memory_wake_reason(true, Stress::Elevated, true, Stress::Elevated), None);
-        assert_eq!(memory_wake_reason(false, Stress::Elevated, false, Stress::Calm), None);
+    fn memory_watcher_wakes_when_a_spill_to_swap_starts_under_pressure() {
+        let tight = reading(Stress::Elevated, 0.0);
+        let spilling = reading(Stress::Elevated, 112.0);
+        assert_eq!(spilling.wake_reason_since(tight), Some("memory starting to spill to swap"));
+        assert_eq!(spilling.wake_reason_since(spilling), None);
+        assert_eq!(tight.wake_reason_since(spilling), None);
+    }
+
+    #[test]
+    fn memory_watcher_wakes_when_pressure_rises_but_not_for_swap_written_while_memory_is_calm() {
+        let calm = reading(Stress::Calm, 0.0);
+        let tight = reading(Stress::Elevated, 0.0);
+        assert_eq!(tight.wake_reason_since(calm), Some("a memory pressure change"));
+        assert_eq!(reading(Stress::Critical, 0.0).wake_reason_since(tight), Some("a memory pressure change"));
+        assert_eq!(calm.wake_reason_since(tight), None);
+        assert_eq!(reading(Stress::Calm, 112.0).wake_reason_since(calm), None);
     }
 }

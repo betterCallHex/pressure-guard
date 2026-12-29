@@ -27,7 +27,7 @@ Written once per scan: every 30 s while calm, every 5 s under stress, every seco
 
 | Field | Meaning |
 |---|---|
-| `trigger` | `timer`, or what woke the scan (`a memory pressure change`, `a thermal state change`, `memory starting to thrash`) |
+| `trigger` | `timer`, or what woke the scan (`a memory pressure change`, `a thermal state change`, `memory starting to spill to swap`; up to 0.9.9 `memory starting to thrash`, which left slower spills to the timer) |
 | `scan_ms` | wall time the scan took; the "stays light" budget |
 | `scan_stages_ms` | wall time in preflight, the probe, condition logging, policy, agent inventory, turns, housekeeping, enforcement, reschedule and user-wait stages, in the order they run. The log and the state file are written on their own thread and are in no stage |
 | `probe_stages_ms` | probe time split into process table, app discovery, resource usage, process descriptions and system counters |
